@@ -3,7 +3,6 @@
 // Kasa Web API. Run behind an HTTPS reverse proxy in production.
 // All passwords and Turso credentials are supplied through environment variables.
 const http = require("node:http");
-const https = require("node:https");
 const crypto = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -12,26 +11,70 @@ const { URL } = require("node:url");
 const ROOT = __dirname;
 const PORT = Number(process.env.PORT || 8787);
 const HOST = process.env.HOST || (process.env.NODE_ENV === "production" ? "0.0.0.0" : "127.0.0.1");
-const PUBLIC_ORIGIN = process.env.APP_ORIGIN || process.env.RENDER_EXTERNAL_URL || `http://localhost:${PORT}`;
+const PUBLIC_ORIGIN = new URL(process.env.APP_ORIGIN || process.env.RENDER_EXTERNAL_URL || `http://localhost:${PORT}`).origin;
 const SESSION_SECRET = process.env.SESSION_SECRET || "";
 const SESSION_MS = 8 * 60 * 60 * 1000;
+const ABSOLUTE_SESSION_MS = 12 * 60 * 60 * 1000;
+const MAX_SESSIONS = 256;
+const MAX_LOGIN_FAILURES = 2048;
 const KDF_ITERATIONS = 600000;
 const sessions = new Map();
 const loginFailures = new Map();
+const deviceChallenges = new Map();
+const devicePairAttempts = new Map();
+const requestWindows = new Map();
 const users = {
-  alper: { id: "default", hash: process.env.ALPER_PASSWORD_HASH || "", url: process.env.ALPER_TURSO_URL || "", token: process.env.ALPER_TURSO_TOKEN || "" },
-  "yarımgötdodo": { id: "user-yarim", hash: process.env.DODO_PASSWORD_HASH || "", url: process.env.DODO_TURSO_URL || "", token: process.env.DODO_TURSO_TOKEN || "" },
-  qorvena: { id: "user-qorvena", hash: process.env.QORVENA_PASSWORD_HASH || "", url: process.env.QORVENA_TURSO_URL || "", token: process.env.QORVENA_TURSO_TOKEN || "" }
+  alper: { id: "default", hash: process.env.ALPER_PASSWORD_HASH || "", url: process.env.ALPER_TURSO_URL || "", token: process.env.ALPER_TURSO_TOKEN || "", setupCode: process.env.ALPER_DEVICE_SETUP_CODE || "" },
+  "yarımgötdodo": { id: "user-yarim", hash: process.env.DODO_PASSWORD_HASH || "", url: process.env.DODO_TURSO_URL || "", token: process.env.DODO_TURSO_TOKEN || "", setupCode: process.env.DODO_DEVICE_SETUP_CODE || "" },
+  qorvena: { id: "user-qorvena", hash: process.env.QORVENA_PASSWORD_HASH || "", url: process.env.QORVENA_TURSO_URL || "", token: process.env.QORVENA_TURSO_TOKEN || "", setupCode: process.env.QORVENA_DEVICE_SETUP_CODE || "" }
 };
 
 function send(res, status, body, headers = {}) {
   const data = Buffer.from(JSON.stringify(body));
-  res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Content-Length": data.length, "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", "X-Frame-Options": "DENY", "Content-Security-Policy": "default-src 'self'; connect-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'", ...headers });
+  const security = securityHeaders();
+  res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Content-Length": data.length, "Cache-Control": "no-store", ...security, ...headers });
   res.end(data);
 }
-function cookie(req, name) { const part = (req.headers.cookie || "").split(";").map(x => x.trim()).find(x => x.startsWith(name + "=")); return part ? decodeURIComponent(part.slice(name.length + 1)) : ""; }
-function cookieFlags() { return `Path=/; HttpOnly; SameSite=Strict; Max-Age=${Math.floor(SESSION_MS / 1000)}${PUBLIC_ORIGIN.startsWith("https://") ? "; Secure" : ""}`; }
-function checkOrigin(req) { const origin = req.headers.origin; return !!origin && origin === PUBLIC_ORIGIN; }
+function securityHeaders() {
+  const headers = { "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", "X-Frame-Options": "DENY", "Cross-Origin-Opener-Policy": "same-origin", "Cross-Origin-Resource-Policy": "same-origin", "Permissions-Policy": "camera=(), microphone=(), geolocation=(), usb=()", "Content-Security-Policy": "default-src 'self'; connect-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; manifest-src 'self'" };
+  if (PUBLIC_ORIGIN.startsWith("https://")) headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains";
+  return headers;
+}
+function sessionCookieName() { return PUBLIC_ORIGIN.startsWith("https://") ? "__Host-kasa_sid" : "kasa_sid"; }
+function cookie(req, name) { const part = (req.headers.cookie || "").split(";").map(x => x.trim()).find(x => x.startsWith(name + "=")); if (!part) return ""; try { return decodeURIComponent(part.slice(name.length + 1)); } catch { return ""; } }
+function cookieFlags(maxAge = SESSION_MS) { return `Path=/; HttpOnly; SameSite=Strict; Max-Age=${Math.floor(maxAge / 1000)}${PUBLIC_ORIGIN.startsWith("https://") ? "; Secure" : ""}`; }
+function checkOrigin(req) { const origin = req.headers.origin; const site = req.headers["sec-fetch-site"]; return !!origin && origin === PUBLIC_ORIGIN && (!site || site === "same-origin" || site === "none"); }
+function clientAddress(req) {
+  return req.socket.remoteAddress || "unknown";
+}
+function pruneLoginFailures(now) {
+  for (const [key, record] of loginFailures) if (record.lastAttempt + 15 * 60 * 1000 < now) loginFailures.delete(key);
+  if (loginFailures.size >= MAX_LOGIN_FAILURES) {
+    const oldest = [...loginFailures.entries()].sort((a, b) => a[1].lastAttempt - b[1].lastAttempt);
+    for (let i = 0; i <= oldest.length - MAX_LOGIN_FAILURES; i++) loginFailures.delete(oldest[i][0]);
+  }
+}
+function allowRequestWindow(key, limit, windowMs, now = Date.now()) {
+  for (const [entry, record] of requestWindows) if (record.until <= now) requestWindows.delete(entry);
+  while (requestWindows.size >= 1024 && !requestWindows.has(key)) requestWindows.delete(requestWindows.keys().next().value);
+  let record = requestWindows.get(key);
+  if (!record || record.until <= now) {
+    record = { count: 0, until: now + windowMs };
+    requestWindows.set(key, record);
+  }
+  if (record.count >= limit) return false;
+  record.count++;
+  return true;
+}
+function allowPairRequest(key, now) {
+  for (const [entry, record] of devicePairAttempts) if (record.expiresAt < now) devicePairAttempts.delete(entry);
+  while (devicePairAttempts.size >= 512) devicePairAttempts.delete(devicePairAttempts.keys().next().value);
+  const record = devicePairAttempts.get(key);
+  if (record && record.count >= 5 && record.expiresAt > now) return false;
+  if (!record || record.expiresAt <= now) devicePairAttempts.set(key, { count: 1, expiresAt: now + 10 * 60 * 1000 });
+  else record.count++;
+  return true;
+}
 function bodyJson(req, max = 2 * 1024 * 1024) {
   return new Promise((resolve, reject) => {
     let size = 0, chunks = [];
@@ -46,7 +89,7 @@ function parsePasswordHash(value) {
   const iterations = Number(fields[1]);
   const salt = Buffer.from(fields[2], "base64");
   const digest = Buffer.from(fields[3], "base64");
-  if (!Number.isInteger(iterations) || iterations < KDF_ITERATIONS || iterations > 1200000 || salt.length < 16 || digest.length !== 32) return null;
+  if (!Number.isInteger(iterations) || iterations < KDF_ITERATIONS || iterations > 1200000 || salt.length < 16 || digest.length !== 32 || salt.toString("base64") !== fields[2] || digest.toString("base64") !== fields[3]) return null;
   return { iterations, salt, digest };
 }
 function verifyPassword(password, value) {
@@ -59,28 +102,30 @@ function verifyPassword(password, value) {
 }
 const DUMMY_PASSWORD_HASH = "pbkdf2-sha256$600000$AAAAAAAAAAAAAAAAAAAAAA==$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
 function authorized(req) {
-  const packed = cookie(req, "kasa_sid").split(".");
+  const packed = cookie(req, sessionCookieName()).split(".");
   if (packed.length !== 2) return null;
   const [sid, signature] = packed;
+  if (!/^[A-Za-z0-9_-]{43}$/.test(sid) || !/^[A-Za-z0-9_-]{43}$/.test(signature)) return null;
   const expected = crypto.createHmac("sha256", SESSION_SECRET).update(sid).digest("base64url");
   if (signature.length !== expected.length || !crypto.timingSafeEqual(Buffer.from(signature), Buffer.from(expected))) return null;
   const session = sessions.get(sid);
-  if (!session || session.expires < Date.now()) { sessions.delete(sid); return null; }
-  session.expires = Date.now() + SESSION_MS;
+  const now = Date.now();
+  if (!session || session.expires < now || session.createdAt + ABSOLUTE_SESSION_MS < now) { sessions.delete(sid); return null; }
+  session.expires = Math.min(now + SESSION_MS, session.createdAt + ABSOLUTE_SESSION_MS);
   return session;
 }
 function tursoEndpoint(value) {
   let text = String(value || "").trim();
   if (text.startsWith("libsql://")) text = "https://" + text.slice(9);
   const parsed = new URL(text);
-  if (parsed.protocol !== "https:" || parsed.username || parsed.password) throw new Error("Turso URL HTTPS olmalı.");
+  if (parsed.protocol !== "https:" || parsed.username || parsed.password || !parsed.hostname.endsWith(".turso.io") || parsed.port || (parsed.pathname !== "/" && parsed.pathname !== "") || parsed.search || parsed.hash) throw new Error("Turso URL biçimi geçersiz.");
   return parsed.origin + "/v2/pipeline";
 }
 function arg(type, value) { return { type, value: String(value) }; }
 async function sql(user, statement, args = []) {
   if (!user.url || !user.token) throw Object.assign(new Error("Bu hesap için Turso bağlantısı yapılandırılmamış."), { status: 503 });
   const response = await fetch(tursoEndpoint(user.url), {
-    method: "POST", signal: AbortSignal.timeout(10000),
+    method: "POST", redirect: "error", signal: AbortSignal.timeout(10000),
     headers: { "Content-Type": "application/json", "Authorization": "Bearer " + user.token },
     body: JSON.stringify({ baton: null, requests: [{ type: "execute", stmt: { sql: statement, args } }, { type: "close" }] })
   });
@@ -90,12 +135,90 @@ async function sql(user, statement, args = []) {
   if (!first || first.type !== "ok" || !first.response || !first.response.result) throw Object.assign(new Error("Turso SQL yanıtı doğrulanamadı."), { status: 502 });
   return first.response.result;
 }
-function cell(value) { return value && typeof value === "object" && "value" in value ? value.value : value; }
+function cell(value) { if (value && typeof value === "object" && value.type === "null") return null; return value && typeof value === "object" && "value" in value ? value.value : value; }
 async function fetchVault(user) {
   const result = await sql(user, "SELECT vault_salt, payload, revision FROM kasa_vault WHERE user_id = ?", [arg("text", user.id)]);
   const rows = result.rows;
   if (!Array.isArray(rows) || !rows.length) return null;
   return { salt: cell(rows[0][0]), payload: cell(rows[0][1]), revision: Number(cell(rows[0][2])) };
+}
+function validDeviceId(value) { return typeof value === "string" && /^[A-Za-z0-9_-]{32,64}$/.test(value); }
+function validDeviceName(value) { return typeof value === "string" && value.trim().length > 0 && value.length <= 80; }
+function importDevicePublicKey(value) {
+  try {
+    if (!value || value.kty !== "EC" || value.crv !== "P-256" || typeof value.x !== "string" || typeof value.y !== "string" || "d" in value) return null;
+    const key = crypto.createPublicKey({ key: value, format: "jwk" });
+    return key.asymmetricKeyType === "ec" && key.asymmetricKeyDetails.namedCurve === "prime256v1" ? key : null;
+  } catch { return null; }
+}
+function consumeDeviceChallenge(id, username, deviceId, purpose, signature, publicKey) {
+  const pending = deviceChallenges.get(id);
+  deviceChallenges.delete(id);
+  if (!pending || pending.expiresAt < Date.now() || pending.username !== username || pending.deviceId !== deviceId || pending.purpose !== purpose || typeof signature !== "string" || !/^[A-Za-z0-9_-]{80,100}$/.test(signature)) return false;
+  const key = importDevicePublicKey(publicKey);
+  if (!key) return false;
+  try { return crypto.verify("sha256", Buffer.from(pending.challenge, "base64url"), { key, dsaEncoding: "ieee-p1363" }, Buffer.from(signature, "base64url")); } catch { return false; }
+}
+function secretMatches(expected, submitted) {
+  const provided = typeof submitted === "string" ? submitted : "";
+  const a = crypto.createHash("sha256").update(String(expected || "")).digest();
+  const b = crypto.createHash("sha256").update(provided).digest();
+  return String(expected || "").length >= 32 && crypto.timingSafeEqual(a, b);
+}
+function issueDeviceChallenge(username, deviceId, purpose) {
+  const now = Date.now();
+  for (const [id, item] of deviceChallenges) if (item.expiresAt < now) deviceChallenges.delete(id);
+  while (deviceChallenges.size >= 1024) deviceChallenges.delete(deviceChallenges.keys().next().value);
+  const id = crypto.randomBytes(24).toString("base64url"), challenge = crypto.randomBytes(32).toString("base64url");
+  deviceChallenges.set(id, { username, deviceId, purpose, challenge, expiresAt: now + 2 * 60 * 1000 });
+  return { challengeId: id, challenge };
+}
+async function fetchDevice(user, deviceId) {
+  const result = await sql(user, "SELECT public_key, device_name, created_at, last_used_at FROM kasa_devices WHERE user_id=? AND device_id=?", [arg("text", user.id), arg("text", deviceId)]);
+  const row = result.rows?.[0];
+  if (!row) return null;
+  return { publicKey: JSON.parse(cell(row[0])), deviceName: cell(row[1]), createdAt: cell(row[2]), lastUsedAt: cell(row[3]) };
+}
+async function deviceCount(user) {
+  const result = await sql(user, "SELECT COUNT(*) FROM kasa_devices WHERE user_id=?", [arg("text", user.id)]);
+  return Number(cell(result.rows?.[0]?.[0]) || 0);
+}
+async function saveDevice(user, deviceId, publicKey, deviceName, isInitial = false) {
+  const result = await sql(user, "INSERT INTO kasa_devices(user_id,device_id,public_key,device_name,created_at,last_used_at,is_initial) VALUES(?,?,?,?,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,?) ON CONFLICT(user_id,device_id) DO NOTHING", [arg("text", user.id), arg("text", deviceId), arg("text", JSON.stringify(publicKey)), arg("text", deviceName.trim()), arg("integer", isInitial ? 1 : 0)]);
+  return Number(result.affected_row_count) === 1;
+}
+async function listDevices(user) {
+  const result = await sql(user, "SELECT device_id,device_name,created_at,last_used_at FROM kasa_devices WHERE user_id=? ORDER BY created_at", [arg("text", user.id)]);
+  return (result.rows || []).map(row => ({ id: cell(row[0]), name: cell(row[1]), createdAt: cell(row[2]), lastUsedAt: cell(row[3]) }));
+}
+function hashPairingCode(value) { return crypto.createHash("sha256").update(String(value)).digest("hex"); }
+async function createPairing(user, data) {
+  const now = Date.now();
+  await sql(user, "DELETE FROM kasa_device_pairings WHERE expires_at < ?", [arg("integer", now - 24 * 60 * 60 * 1000)]);
+  const count = await sql(user, "SELECT COUNT(*) FROM kasa_device_pairings WHERE user_id=? AND expires_at>? AND approved_at IS NULL", [arg("text", user.id), arg("integer", now)]);
+  if (Number(cell(count.rows?.[0]?.[0]) || 0) >= 20) throw Object.assign(new Error("Çok fazla bekleyen cihaz isteği var."), { status: 429 });
+  const requestId = crypto.randomBytes(24).toString("base64url"), code = crypto.randomBytes(8).toString("base64url");
+  await sql(user, "INSERT INTO kasa_device_pairings(request_id,user_id,device_id,public_key,device_name,code_hash,expires_at,approved_at) VALUES(?,?,?,?,?,?,?,NULL)", [arg("text", requestId), arg("text", user.id), arg("text", data.deviceId), arg("text", JSON.stringify(data.publicKey)), arg("text", data.deviceName.trim()), arg("text", hashPairingCode(code)), arg("integer", now + 10 * 60 * 1000)]);
+  return { requestId, code, expiresAt: now + 10 * 60 * 1000 };
+}
+async function fetchPairingByCode(user, code) {
+  const result = await sql(user, "SELECT request_id,device_id,public_key,device_name,expires_at FROM kasa_device_pairings WHERE user_id=? AND code_hash=? AND expires_at>? AND approved_at IS NULL", [arg("text", user.id), arg("text", hashPairingCode(code)), arg("integer", Date.now())]);
+  const row = result.rows?.[0];
+  return row ? { requestId: cell(row[0]), deviceId: cell(row[1]), publicKey: JSON.parse(cell(row[2])), deviceName: cell(row[3]), expiresAt: Number(cell(row[4])) } : null;
+}
+async function markPairingApproved(user, requestId) {
+  await sql(user, "UPDATE kasa_device_pairings SET approved_at=?,code_hash=NULL WHERE request_id=? AND user_id=? AND approved_at IS NULL", [arg("integer", Date.now()), arg("text", requestId), arg("text", user.id)]);
+}
+async function pairingApproved(user, requestId) {
+  const result = await sql(user, "SELECT p.expires_at,d.device_id FROM kasa_device_pairings p LEFT JOIN kasa_devices d ON d.user_id=p.user_id AND d.device_id=p.device_id WHERE p.user_id=? AND p.request_id=?", [arg("text", user.id), arg("text", requestId)]);
+  const row = result.rows?.[0];
+  if (!row || Number(cell(row[0])) < Date.now()) return null;
+  return { approved: cell(row[1]) !== null, expiresAt: Number(cell(row[0])) };
+}
+async function revokeDevice(user, deviceId) {
+  const result = await sql(user, "DELETE FROM kasa_devices WHERE user_id=? AND device_id=?", [arg("text", user.id), arg("text", deviceId)]);
+  await sql(user, "DELETE FROM kasa_device_pairings WHERE user_id=? AND device_id=?", [arg("text", user.id), arg("text", deviceId)]);
+  return Number(result.affected_row_count) === 1;
 }
 async function writeVault(user, data) {
   if (!data || typeof data.salt !== "string" || typeof data.payload !== "string" || !Number.isSafeInteger(data.expectedRevision) || data.expectedRevision < 0 || data.payload.length > 1500000) throw Object.assign(new Error("Geçersiz kasa verisi."), { status: 400 });
@@ -129,8 +252,7 @@ function staticFile(res, pathname) {
   fs.readFile(full, (err, data) => {
     if (err) { res.writeHead(404); return res.end(); }
     const type = file.endsWith(".js") ? "text/javascript; charset=utf-8" : file.endsWith(".css") ? "text/css; charset=utf-8" : file.endsWith(".webmanifest") ? "application/manifest+json; charset=utf-8" : "text/html; charset=utf-8";
-    const headers = { "Content-Type": type, "Cache-Control": file === "index.html" ? "no-cache" : "public, max-age=3600", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", "X-Frame-Options": "DENY", "Content-Security-Policy": "default-src 'self'; connect-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'" };
-    if (PUBLIC_ORIGIN.startsWith("https://")) headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains";
+    const headers = { "Content-Type": type, "Cache-Control": file === "index.html" ? "no-cache" : "public, max-age=3600", ...securityHeaders() };
     res.writeHead(200, headers);
     res.end(data);
   });
@@ -141,36 +263,148 @@ const server = http.createServer(async (req, res) => {
   if (req.method === "GET" && staticFile(res, url.pathname)) return;
   if (url.pathname.startsWith("/api/") && req.method !== "GET" && !checkOrigin(req)) return send(res, 403, { error: "İstek kaynağı reddedildi." });
   try {
+    if (req.method === "POST" && url.pathname === "/api/device/challenge") {
+      const body = await bodyJson(req, 8192), username = typeof body.username === "string" ? body.username.toLocaleLowerCase("tr-TR").trim() : "";
+      const purpose = body.purpose;
+      if (!Object.hasOwn(users, username) || !validDeviceId(body.deviceId) || !["bootstrap", "login"].includes(purpose)) return send(res, 400, { error: "Cihaz isteği geçersiz." });
+      if (!allowRequestWindow(clientAddress(req) + ":device-challenge", 30, 60 * 1000)) return send(res, 429, { error: "Çok fazla cihaz doğrulama isteği. Bir dakika sonra tekrar dene." });
+      return send(res, 200, issueDeviceChallenge(username, body.deviceId, purpose));
+    }
+    if (req.method === "POST" && url.pathname === "/api/device/bootstrap") {
+      const body = await bodyJson(req, 16384), username = typeof body.username === "string" ? body.username.toLocaleLowerCase("tr-TR").trim() : "";
+      const user = Object.hasOwn(users, username) ? users[username] : null;
+      const password = typeof body.password === "string" ? body.password : "";
+      const bucket = clientAddress(req) + ":" + username, now = Date.now();
+      pruneLoginFailures(now);
+      const record = loginFailures.get(bucket) || { count: 0, until: 0 };
+      if (record.until > now) return send(res, 429, { error: "Çok fazla başarısız kurulum denemesi. Daha sonra tekrar dene." });
+      const passwordOk = await verifyPassword(password, user ? user.hash : DUMMY_PASSWORD_HASH);
+      if (!user || !passwordOk || !secretMatches(user.setupCode, body.setupCode)) { record.count++; record.lastAttempt = now; if (record.count >= 6) { record.count = 0; record.until = now + 5 * 60 * 1000; } loginFailures.set(bucket, record); return send(res, 401, { error: "İlk cihaz kurulumu doğrulanamadı." }); }
+      if (!validDeviceId(body.deviceId) || !validDeviceName(body.deviceName) || !importDevicePublicKey(body.publicKey) || !consumeDeviceChallenge(body.challengeId, username, body.deviceId, "bootstrap", body.signature, body.publicKey)) { record.count++; record.lastAttempt = now; if (record.count >= 6) { record.count = 0; record.until = now + 5 * 60 * 1000; } loginFailures.set(bucket, record); return send(res, 401, { error: "İlk cihaz kurulumu doğrulanamadı." }); }
+      loginFailures.delete(bucket);
+      if (await deviceCount(user) !== 0) return send(res, 409, { error: "Bu hesapta cihaz kayıtlı; yeni cihazı eşleştirme koduyla onayla." });
+      if (!await saveDevice(user, body.deviceId, body.publicKey, body.deviceName, true)) return send(res, 409, { error: "Cihaz kaydedilemedi." });
+      return send(res, 200, { registered: true });
+    }
+    if (req.method === "POST" && url.pathname === "/api/device/pair") {
+      const body = await bodyJson(req, 16384), username = typeof body.username === "string" ? body.username.toLocaleLowerCase("tr-TR").trim() : "";
+      const user = Object.hasOwn(users, username) ? users[username] : null;
+      if (!user || !validDeviceId(body.deviceId) || !validDeviceName(body.deviceName) || !importDevicePublicKey(body.publicKey)) return send(res, 400, { error: "Cihaz isteği geçersiz." });
+      if (!allowPairRequest(clientAddress(req) + ":" + user.id, Date.now())) return send(res, 429, { error: "Bu ağdan çok fazla eşleştirme isteği yapıldı. Daha sonra tekrar dene." });
+      if (await fetchDevice(user, body.deviceId)) return send(res, 409, { error: "Bu tarayıcı zaten kayıtlı; giriş sayfasını yenile." });
+      return send(res, 200, await createPairing(user, body));
+    }
+    if (req.method === "POST" && url.pathname === "/api/device/pairing-status") {
+      const body = await bodyJson(req, 4096), username = typeof body.username === "string" ? body.username.toLocaleLowerCase("tr-TR").trim() : "";
+      const user = Object.hasOwn(users, username) ? users[username] : null;
+      if (!user || typeof body.requestId !== "string" || !/^[A-Za-z0-9_-]{32}$/.test(body.requestId)) return send(res, 400, { error: "Eşleştirme isteği geçersiz." });
+      if (!allowRequestWindow(clientAddress(req) + ":pairing-status:" + user.id, 30, 60 * 1000)) return send(res, 429, { error: "Çok sık eşleştirme durumu sorgulanıyor. Biraz sonra tekrar dene." });
+      const state = await pairingApproved(user, body.requestId);
+      return send(res, 200, { approved: !!state?.approved, expired: !state });
+    }
     if (req.method === "POST" && url.pathname === "/api/login") {
       const body = await bodyJson(req, 8192);
-      const username = String(body.username || "").toLocaleLowerCase("tr-TR").trim();
-      const user = users[username];
-      const ip = req.socket.remoteAddress || "unknown";
+      const submittedUsername = typeof body.username === "string" ? body.username : "";
+      const username = submittedUsername.length <= 64 ? submittedUsername.toLocaleLowerCase("tr-TR").trim() : "";
+      const password = typeof body.password === "string" ? body.password : "";
+      const user = Object.hasOwn(users, username) ? users[username] : null;
+      const ip = clientAddress(req);
       const bucket = ip + ":" + username;
+      const now = Date.now();
+      pruneLoginFailures(now);
       const record = loginFailures.get(bucket) || { count: 0, until: 0 };
       if (record.until > Date.now()) return send(res, 429, { error: "Çok fazla başarısız giriş. Birkaç dakika sonra tekrar dene." });
-      const passwordOk = await verifyPassword(body.password, user ? user.hash : DUMMY_PASSWORD_HASH);
+      const passwordOk = await verifyPassword(password, user ? user.hash : DUMMY_PASSWORD_HASH);
       if (!user || !passwordOk) {
-        record.count += 1; if (record.count >= 6) { record.count = 0; record.until = Date.now() + 5 * 60 * 1000; }
+        record.count += 1; record.lastAttempt = now; if (record.count >= 6) { record.count = 0; record.until = now + 5 * 60 * 1000; }
         loginFailures.set(bucket, record);
         return send(res, 401, { error: "Kullanıcı adı veya parola hatalı." });
       }
+      if (!validDeviceId(body.deviceId)) return send(res, 401, { error: "Kullanıcı adı, parola veya onaylı cihaz doğrulanamadı." });
+      const device = await fetchDevice(user, body.deviceId);
+      if (!device || !consumeDeviceChallenge(body.challengeId, username, body.deviceId, "login", body.signature, device.publicKey)) {
+        record.count += 1; record.lastAttempt = now; if (record.count >= 6) { record.count = 0; record.until = now + 5 * 60 * 1000; }
+        loginFailures.set(bucket, record);
+        return send(res, 401, { error: "Kullanıcı adı, parola veya onaylı cihaz doğrulanamadı." });
+      }
+      await sql(user, "UPDATE kasa_devices SET last_used_at=CURRENT_TIMESTAMP WHERE user_id=? AND device_id=?", [arg("text", user.id), arg("text", body.deviceId)]);
       loginFailures.delete(bucket);
       if (!SESSION_SECRET || SESSION_SECRET.length < 32) return send(res, 503, { error: "Sunucu oturum anahtarı yapılandırılmamış." });
+      for (const [sid, session] of sessions) if (session.expires < now || session.createdAt + ABSOLUTE_SESSION_MS < now) sessions.delete(sid);
+      const userSessions = [...sessions.entries()].filter(([, session]) => session.username === username);
+      while (userSessions.length >= 10) { const [sid] = userSessions.shift(); sessions.delete(sid); }
+      while (sessions.size >= MAX_SESSIONS) sessions.delete(sessions.keys().next().value);
       const sid = crypto.randomBytes(32).toString("base64url");
-      sessions.set(sid, { username, userId: user.id, expires: Date.now() + SESSION_MS });
+      sessions.set(sid, { username, userId: user.id, deviceId: body.deviceId, createdAt: now, expires: now + SESSION_MS });
       const signature = crypto.createHmac("sha256", SESSION_SECRET).update(sid).digest("base64url");
-      return send(res, 200, { username, userId: user.id }, { "Set-Cookie": `kasa_sid=${encodeURIComponent(sid + "." + signature)}; ${cookieFlags()}` });
+      return send(res, 200, { username, userId: user.id }, { "Set-Cookie": `${sessionCookieName()}=${encodeURIComponent(sid + "." + signature)}; ${cookieFlags()}` });
     }
     if (req.method === "POST" && url.pathname === "/api/logout") {
       const auth = authorized(req); if (auth) sessions.forEach((v, k) => { if (v === auth) sessions.delete(k); });
-      return send(res, 200, { ok: true }, { "Set-Cookie": "kasa_sid=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0" });
+      return send(res, 200, { ok: true }, { "Set-Cookie": `${sessionCookieName()}=; ${cookieFlags(0)}` });
     }
     const auth = authorized(req);
+    if (req.method === "GET" && url.pathname === "/api/devices") {
+      if (!auth) return send(res, 401, { error: "Oturum açılmalı." });
+      return send(res, 200, { currentDeviceId: auth.deviceId, devices: await listDevices(users[auth.username]) });
+    }
+    if (req.method === "POST" && url.pathname === "/api/device/approve") {
+      if (!auth) return send(res, 401, { error: "Oturum açılmalı." });
+      const body = await bodyJson(req, 8192), account = users[auth.username];
+      const bucket = clientAddress(req) + ":device-approve:" + auth.username, now = Date.now();
+      pruneLoginFailures(now);
+      const failures = loginFailures.get(bucket) || { count: 0, until: 0 };
+      if (failures.until > now) return send(res, 429, { error: "Çok fazla başarısız cihaz onayı. Birkaç dakika sonra tekrar dene." });
+      const passwordOk = await verifyPassword(body.password, account.hash);
+      const code = typeof body.code === "string" ? body.code.trim() : "";
+      if (!passwordOk) {
+        failures.count++; failures.lastAttempt = now;
+        if (failures.count >= 6) { failures.count = 0; failures.until = now + 5 * 60 * 1000; }
+        loginFailures.set(bucket, failures);
+        return send(res, 401, { error: "Parola doğrulanamadı." });
+      }
+      if (!/^[A-Za-z0-9_-]{11}$/.test(code)) {
+        failures.count++; failures.lastAttempt = now;
+        if (failures.count >= 6) { failures.count = 0; failures.until = now + 5 * 60 * 1000; }
+        loginFailures.set(bucket, failures);
+        return send(res, 400, { error: "Eşleştirme kodu geçersiz veya süresi dolmuş." });
+      }
+      const pairing = await fetchPairingByCode(account, code);
+      if (!pairing) {
+        failures.count++; failures.lastAttempt = now;
+        if (failures.count >= 6) { failures.count = 0; failures.until = now + 5 * 60 * 1000; }
+        loginFailures.set(bucket, failures);
+        return send(res, 400, { error: "Eşleştirme kodu geçersiz veya süresi dolmuş." });
+      }
+      loginFailures.delete(bucket);
+      if (!await saveDevice(account, pairing.deviceId, pairing.publicKey, pairing.deviceName)) return send(res, 409, { error: "Cihaz zaten kayıtlı veya eklenemedi." });
+      await markPairingApproved(account, pairing.requestId);
+      return send(res, 200, { approved: true, deviceName: pairing.deviceName });
+    }
+    if (req.method === "POST" && url.pathname === "/api/device/revoke") {
+      if (!auth) return send(res, 401, { error: "Oturum açılmalı." });
+      const body = await bodyJson(req, 8192), account = users[auth.username];
+      const bucket = clientAddress(req) + ":device-revoke:" + auth.username, now = Date.now();
+      pruneLoginFailures(now);
+      const failures = loginFailures.get(bucket) || { count: 0, until: 0 };
+      if (failures.until > now) return send(res, 429, { error: "Çok fazla başarısız cihaz işlemi. Birkaç dakika sonra tekrar dene." });
+      if (!await verifyPassword(body.password, account.hash)) {
+        failures.count++; failures.lastAttempt = now;
+        if (failures.count >= 6) { failures.count = 0; failures.until = now + 5 * 60 * 1000; }
+        loginFailures.set(bucket, failures);
+        return send(res, 401, { error: "Parola doğrulanamadı." });
+      }
+      loginFailures.delete(bucket);
+      if (!validDeviceId(body.deviceId) || body.deviceId === auth.deviceId) return send(res, 400, { error: "Bu cihaz buradan kaldırılamaz." });
+      if (await deviceCount(account) < 2) return send(res, 409, { error: "Hesapta en az bir onaylı cihaz kalmalı." });
+      if (!await revokeDevice(account, body.deviceId)) return send(res, 404, { error: "Cihaz bulunamadı." });
+      for (const [sid, session] of sessions) if (session.username === auth.username && session.deviceId === body.deviceId) sessions.delete(sid);
+      return send(res, 200, { revoked: true });
+    }
     if (req.method === "GET" && url.pathname === "/api/vault") {
       if (!auth) return send(res, 401, { error: "Oturum açılmalı." });
       const remote = await fetchVault(users[auth.username]);
-      return send(res, 200, { vault: remote });
+      return send(res, 200, { userId: auth.userId, vault: remote });
     }
     if (req.method === "PUT" && url.pathname === "/api/vault") {
       if (!auth) return send(res, 401, { error: "Oturum açılmalı." });
@@ -181,12 +415,35 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "GET" && url.pathname === "/api/health") return send(res, 200, { ok: true });
     return send(res, 404, { error: "Bulunamadı." });
   } catch (error) {
-    return send(res, Number(error.status) || 502, { error: error.message || "İstek tamamlanamadı." });
+    const status = Number(error.status);
+    const clientError = status >= 400 && status < 500;
+    const unavailable = status === 503;
+    return send(res, clientError || unavailable ? status : 500, { error: clientError || unavailable ? error.message : "İstek tamamlanamadı." });
   }
 });
+server.headersTimeout = 15000;
+server.requestTimeout = 30000;
+server.keepAliveTimeout = 5000;
+server.maxHeadersCount = 100;
+
+function validateRuntimeConfig() {
+  if (process.env.NODE_ENV !== "production") return;
+  if (!PUBLIC_ORIGIN.startsWith("https://")) throw new Error("Üretimde APP_ORIGIN HTTPS olmalı.");
+  if (Buffer.byteLength(SESSION_SECRET, "utf8") < 32 || SESSION_SECRET.toLowerCase().includes("replace-with")) throw new Error("Üretim SESSION_SECRET en az 32 rastgele byte olmalı.");
+  for (const username of ["alper", "qorvena", "yarımgötdodo"]) {
+    const user = users[username];
+    const values = [user.hash, user.url, user.token];
+    const configured = values.some(Boolean);
+    if (!configured && username === "yarımgötdodo") continue;
+    if (values.some(value => !value)) throw new Error(`${username} hesabının Turso URL/token/parola hash ayarları eksik.`);
+    if (!parsePasswordHash(user.hash)) throw new Error(`${username} hesabının parola hash biçimi geçersiz.`);
+    if (Buffer.byteLength(user.setupCode, "utf8") < 32) throw new Error(`${username} hesabı için en az 32 byte ilk cihaz kurulum kodu gerekli.`);
+    tursoEndpoint(user.url);
+  }
+}
 
 if (require.main === module) {
-  if (process.env.NODE_ENV === "production" && !PUBLIC_ORIGIN.startsWith("https://")) throw new Error("Üretimde APP_ORIGIN HTTPS olmalı.");
+  validateRuntimeConfig();
   server.listen(PORT, HOST, () => console.log(`Kasa Web API listening on ${HOST}:${PORT}`));
 }
-module.exports = { server, verifyPassword, parsePasswordHash, writeVault };
+module.exports = { server, verifyPassword, parsePasswordHash, writeVault, validateRuntimeConfig };
