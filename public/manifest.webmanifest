@@ -1,0 +1,10 @@
+{
+  "name": "Kasa",
+  "short_name": "Kasa",
+  "description": "Şifreli kişisel parola kasası",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#20211e",
+  "theme_color": "#171916",
+  "icons": []
+}

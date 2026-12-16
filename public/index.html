@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="tr">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#171916"><title>Kasa</title><link rel="manifest" href="/manifest.webmanifest"><link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <main id="loginView" class="login-shell">
+    <section class="login-card">
+      <div class="brand-mark">K</div><p class="eyebrow">KİŞİSEL ŞİFRE KASAN</p><h1>Kasa’ya giriş yap</h1>
+      <p class="muted">Kullanıcı hesabını seçip ana parolanı gir.</p>
+      <form id="loginForm">
+        <label for="loginUser">Kullanıcı</label>
+        <select id="loginUser"><option value="alper">Alper</option><option value="yarımgötdodo">Yarımgötdodo</option><option value="qorvena">Qorvena</option></select>
+        <label for="loginPassword">Ana parola</label><input id="loginPassword" type="password" autocomplete="current-password" required maxlength="1024">
+        <button class="primary wide" type="submit">Giriş yap</button><div id="loginMessage" class="message" role="status"></div>
+      </form>
+      <p class="footnote">Kasa içeriği tarayıcıda şifrelenir. İnternet yokken daha önce bu cihazda açılmış kasaya erişebilirsin.</p>
+    </section>
+  </main>
+
+  <main id="appView" class="app hidden">
+    <header class="topbar"><button id="menuToggle" class="icon-button mobile-only" aria-label="Menüyü aç">☰</button><div class="search-box"><span>⌕</span><input id="searchInput" placeholder="Kayıtlarda ara" autocomplete="off"><button id="clearSearch" class="clear-search hidden" aria-label="Aramayı temizle">×</button></div><span id="syncStatus" class="sync-status">Yerel kasa</span><button id="newEntry" class="primary">＋ <span>Yeni kayıt</span></button><button id="lockButton" class="icon-button" title="Kasayı kilitle">◉</button></header>
+    <aside id="sidebar" class="sidebar"><div class="account-name" id="accountName"></div><div id="syncInfo" class="sync-info">● Yerel kasa</div><nav><button data-view="all" class="nav-item active">▣ <span>Tüm öğeler</span></button><button data-view="favorites" class="nav-item">★ <span>Favoriler</span></button></nav><div class="section-title">GRUPLAR <button id="addGroup" class="small-icon" title="Grup ekle">＋</button></div><div id="groupList" class="group-list"></div><button id="deleteGroup" class="delete-group">−　Grubu sil</button></aside>
+    <section class="entry-list"><div class="list-heading"><h2 id="listTitle">Tüm öğeler</h2><span id="entryCount"></span></div><div id="entries" class="entries"></div><div id="emptyList" class="empty-state hidden">Bu görünümde kayıt yok.</div></section>
+    <section id="details" class="details"><div class="empty-details">Bir kayıt seç veya yeni kayıt oluştur.</div></section>
+    <div id="toast" class="toast" role="status"></div>
+  </main>
+
+  <dialog id="editorDialog"><form id="entryForm" method="dialog" class="editor-form"><div class="dialog-head"><div><p class="eyebrow">KASA KAYDI</p><h2 id="editorTitle">Yeni kayıt</h2></div><button type="button" class="icon-button" id="closeEditor" aria-label="Kapat">×</button></div><input type="hidden" id="entryId"><label for="title">Başlık</label><input id="title" maxlength="160" required placeholder="Örn. E-posta"><label for="username">Kullanıcı adı / e-posta</label><input id="username" maxlength="320" autocomplete="off"><label for="password">Parola</label><div class="password-input"><input id="password" type="password" maxlength="4096" autocomplete="new-password"><button type="button" id="generatePassword" class="secondary">Üret</button></div><label for="url">Web adresi</label><input id="url" maxlength="2048" placeholder="https://"><label for="groupSelect">Grup</label><select id="groupSelect"></select><label for="notes">Notlar</label><textarea id="notes" rows="4" maxlength="12000"></textarea><div class="form-actions"><button type="button" id="cancelEdit" class="secondary">Vazgeç</button><button type="submit" class="primary">Kaydet</button></div></form></dialog>
+
+  <dialog id="generatorDialog"><form method="dialog" class="generator-form"><div class="dialog-head"><div><p class="eyebrow">GÜVENLİ PAROLA</p><h2>Parola üretici</h2></div><button type="button" class="icon-button" id="closeGenerator">×</button></div><label>Karakter sayısı <output id="lengthOutput">20</output></label><input id="lengthRange" type="range" min="8" max="64" value="20"><div class="check-grid"><label><input id="useLetters" type="checkbox" checked> Harfler (A–Z, a–z)</label><label><input id="useNumbers" type="checkbox" checked> Sayılar (0–9)</label><label><input id="useSymbols" type="checkbox" checked> Özel karakterler</label></div><div class="generated"><input id="generatedPassword" readonly><button id="copyGenerated" type="button" class="secondary">Kopyala</button></div><button id="makePassword" type="button" class="primary wide">Yeni parola üret</button><button id="useGenerated" type="button" class="secondary wide">Kayda ekle</button></form></dialog>
+  <script src="/app.js" defer></script>
+</body></html>
