@@ -12,7 +12,7 @@ const { URL } = require("node:url");
 const ROOT = __dirname;
 const PORT = Number(process.env.PORT || 8787);
 const HOST = process.env.HOST || (process.env.NODE_ENV === "production" ? "0.0.0.0" : "127.0.0.1");
-const PUBLIC_ORIGIN = process.env.APP_ORIGIN || `http://localhost:${PORT}`;
+const PUBLIC_ORIGIN = process.env.APP_ORIGIN || process.env.RENDER_EXTERNAL_URL || `http://localhost:${PORT}`;
 const SESSION_SECRET = process.env.SESSION_SECRET || "";
 const SESSION_MS = 8 * 60 * 60 * 1000;
 const KDF_ITERATIONS = 600000;

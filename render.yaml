@@ -1,0 +1,38 @@
+services:
+  - type: web
+    name: kasa-web
+    runtime: node
+    plan: starter
+    region: frankfurt
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: APP_ORIGIN
+        fromService:
+          type: web
+          name: kasa-web
+          envVarKey: RENDER_EXTERNAL_URL
+      - key: SESSION_SECRET
+        generateValue: true
+      - key: ALPER_TURSO_URL
+        sync: false
+      - key: ALPER_TURSO_TOKEN
+        sync: false
+      - key: ALPER_PASSWORD_HASH
+        sync: false
+      - key: QORVENA_TURSO_URL
+        sync: false
+      - key: QORVENA_TURSO_TOKEN
+        sync: false
+      - key: QORVENA_PASSWORD_HASH
+        sync: false
+      - key: DODO_TURSO_URL
+        sync: false
+      - key: DODO_TURSO_TOKEN
+        sync: false
+      - key: DODO_PASSWORD_HASH
+        sync: false

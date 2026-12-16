@@ -36,11 +36,19 @@ The payload is base64 encoded JSON containing an encrypted envelope. New envelop
 
 Remote access needs a public HTTPS origin and a Node host running this API. Put `APP_ORIGIN`, `SESSION_SECRET`, password hashes, database URLs, and Turso tokens in host secrets. Configure HTTPS at the host or reverse proxy. Do not serve this app from a static file host: the API is required to keep Turso tokens out of the browser.
 
+### Render setup
+
+The repository includes `render.yaml` for a Frankfurt Node web service. In Render, create a Blueprint from `EskiDostum/kasa-web` on the `main` branch. Render builds and deploys each pushed commit. The Blueprint generates `SESSION_SECRET` and keeps the Turso URLs, tokens, and password hashes out of Git. Enter those secret values in Render when prompted; leave the Dodo values blank until that account is ready. `APP_ORIGIN` is derived from Render's service URL.
+
+Before making the service available, set each configured account's password hash to a strong password that already unlocks that account's encrypted vault. Generate hashes locally with `node create-user-hash.js`; never put plaintext passwords, Turso tokens, or real `.env` files in GitHub. The existing temporary `123` password is not suitable for an internet facing service. Do not deploy until those account passwords have been changed and verified against the Turso vaults.
+
+The deployment requires a Node web-service plan that stays available for the intended use. Render account connection, service creation, secret entry, and any plan charges must be completed in the Render dashboard by the owner.
+
 The session cookie is HttpOnly and SameSite=Strict; mutating API routes check the request origin. Login attempts are rate limited. The server keeps sessions in memory, so a service restart signs everyone out. Use one application instance unless a shared session store is added.
 
 ## Local/offline behavior
 
-After a successful first online login, the browser caches the app shell and stores only encrypted vault payloads in IndexedDB. It can unlock and edit that device's cached vault while offline, then uploads pending changes when the API is reachable. Concurrent edits create a conflict copy instead of silently overwriting either version. Clearing browser storage or losing the device removes that device's offline copy; a fully synchronized Turso copy remains available on a newly configured device.
+After a successful first online login, the browser caches the app shell and stores only encrypted vault payloads in IndexedDB. It can unlock and edit that device's cached vault while offline, then uploads pending changes when the API is reachable. Concurrent edits show a choice between the device copy and the Turso copy; the unselected encrypted copy is retained in that browser's IndexedDB. Clearing browser storage or losing the device removes that device's offline copy; a fully synchronized Turso copy remains available on a newly configured device.
 
 ## Device access model
 
@@ -48,4 +56,4 @@ MAC addresses cannot be used to identify a browser over the public internet. Rou
 
 ## Current rollout boundary
 
-This is an initial web conversion, not a production deployment. Account passwords are set through server secrets; the desktop password change dialog has not yet been ported. Device registration/approval, account recovery, persistent sessions, backups/version history, and conflict resolution UI still need implementation before using it as the only password store. The desktop app remains a separate client and should not be updated from this web scaffold until cross-client migration is deliberately verified.
+This is an initial web conversion, not a production deployment. Account passwords are set through server secrets; the desktop password change dialog has not yet been ported. Device registration/approval, account recovery, persistent sessions, and independent backups/version history still need implementation before using it as the only password store. The desktop app remains a separate client and should not be updated from this web scaffold until cross-client migration is deliberately verified.
