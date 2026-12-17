@@ -1,5 +1,12 @@
--- Run once in each account's existing Turso database (Alper and Qorvena).
+-- Run once in each new web-only Turso database. Never reuse a desktop database.
 -- The application deliberately does not create or alter tables automatically.
+
+CREATE TABLE IF NOT EXISTS kasa_vault (
+  user_id TEXT PRIMARY KEY NOT NULL,
+  vault_salt TEXT NOT NULL,
+  payload TEXT NOT NULL,
+  revision INTEGER NOT NULL CHECK (revision >= 1)
+);
 
 CREATE TABLE IF NOT EXISTS kasa_devices (
   user_id TEXT NOT NULL,

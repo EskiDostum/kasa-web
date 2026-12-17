@@ -1,10 +1,10 @@
 # Kasa Web
 
-Browser based web conversion scaffold for the existing Kasa vault. The browser encrypts vault data; the Node API owns Turso access tokens and performs revision guarded writes with read-after-write verification.
+Standalone browser-based password vault. It uses dedicated web-only Turso databases and does not connect to or synchronize with the desktop Kasa databases. The browser encrypts vault data; the Node API owns Turso access tokens and performs revision-guarded writes with read-after-write verification.
 
 ## Run locally
 
-Requires Node.js 20 or newer. Copy `.env.example` to `.env`, configure the values below, then run `npm start` and open `http://localhost:8787`. Do not commit `.env` or send it to anyone.
+Requires Node.js 20 or newer. Copy `.env.example` to `.env`, configure the values below, then run `npm start` and open `http://localhost:8787`. Create separate web-only Turso databases and never reuse desktop database URLs or tokens. Do not commit `.env` or send it to anyone.
 
 Create a session key with:
 
@@ -12,35 +12,31 @@ Create a session key with:
 node -e "process.stdout.write(require('node:crypto').randomBytes(48).toString('base64url'))"
 ```
 
-Generate a separate password hash for each account with `node create-user-hash.js`. The helper asks for the password without echoing it and outputs one `*_PASSWORD_HASH` value. Use unique passwords of at least 12 characters. The value must match that account's current vault master password, because the same password unlocks the existing encrypted Turso payload. If a desktop vault still uses the temporary `123`, change it in the desktop app and confirm its Turso sync before setting the web hash. Add each result to `.env` or, for deployment, the hosting provider's secret manager. Do not use `123` for an internet accessible service.
+Generate a separate password hash for each web account with `node create-user-hash.js`. The helper asks for the password without echoing it and outputs one `*_PASSWORD_HASH` value. Use unique passwords of at least 12 characters. This password becomes the web vault's master password; it does not need to match any desktop password because the web vault has a separate, initially empty database. Add each result to `.env` or, for deployment, the hosting provider's secret manager. Do not use `123` for an internet-accessible service.
 
 Set these account values independently in the hosting provider's secret/environment settings, not in GitHub files:
 
-- Alper: `ALPER_TURSO_URL`, `ALPER_TURSO_TOKEN`, `ALPER_PASSWORD_HASH`, `ALPER_DEVICE_SETUP_CODE`
-- Qorvena: `QORVENA_TURSO_URL`, `QORVENA_TURSO_TOKEN`, `QORVENA_PASSWORD_HASH`, `QORVENA_DEVICE_SETUP_CODE`
-- Dodo: `DODO_TURSO_URL`, `DODO_TURSO_TOKEN`, `DODO_PASSWORD_HASH`, `DODO_DEVICE_SETUP_CODE`
+- Alper: `ALPER_WEB_TURSO_URL`, `ALPER_WEB_TURSO_TOKEN`, `ALPER_PASSWORD_HASH`, `ALPER_DEVICE_SETUP_CODE`
+- Qorvena: `QORVENA_WEB_TURSO_URL`, `QORVENA_WEB_TURSO_TOKEN`, `QORVENA_PASSWORD_HASH`, `QORVENA_DEVICE_SETUP_CODE`
+- Dodo: `DODO_WEB_TURSO_URL`, `DODO_WEB_TURSO_TOKEN`, `DODO_PASSWORD_HASH`, `DODO_DEVICE_SETUP_CODE`
 
-The Dodo account can remain unconfigured until its database is ready. The API never returns these tokens to the browser. It selects the database based on the authenticated username and fixed user ID. `.env.example` contains placeholders only; create a local `.env` for development or use the Render dashboard for deployment. `.gitignore` excludes `.env` and other `.env.*` files (except this example). Never commit actual URLs with credentials, tokens, password hashes, setup codes, or a populated `.env`.
+Create a separate web-only Turso database for each enabled account and use its URL/token above; never point these variables to the desktop databases. An account may remain unconfigured until its web database is ready. A configured password hash lets the service authenticate that account; if its database URL/token are missing, a correct password receives a database-configuration error while an incorrect password receives the normal login error. The API never returns database tokens to the browser. It selects the database based on the authenticated username and fixed user ID. `.env.example` contains blank placeholders only; create a local `.env` for development or use the Render dashboard for deployment. `.gitignore` excludes `.env` and other `.env.*` files (except this example). Never commit actual URLs with credentials, tokens, password hashes, setup codes, or a populated `.env`.
 
-## Existing Turso schema
+## New web-only Turso schema
 
-The API expects the existing table and does not create it:
+Run `security-schema.sql` in each new web-only Turso database before using the app. It creates the empty vault table and device-management tables. The API does not create or alter tables automatically. Do not run this as a way to reuse a desktop database; configure separate web databases instead.
 
-```sql
-kasa_vault(user_id, vault_salt, payload, revision)
-```
-
-The payload is base64 encoded JSON containing an encrypted envelope. New envelopes preserve the desktop app's format: PBKDF2-HMAC-SHA256 with 600,000 iterations, AES-256-CBC encryption, and HMAC-SHA256 authentication. Existing 310,000 iteration v1 envelopes can be opened and are rewritten in v2 when a client migrates them. The API validates the envelope shape but cannot decrypt it.
+The first successful web login creates a new, empty vault in the web database. Its payload is base64-encoded JSON containing an encrypted envelope using PBKDF2-HMAC-SHA256 with 600,000 iterations, AES-256-CBC encryption, and HMAC-SHA256 authentication. The desktop database and its vault contents are not imported.
 
 ## Deployment requirements
 
-Remote access needs a public HTTPS origin and a Node host running this API. Put `APP_ORIGIN`, `SESSION_SECRET`, password hashes, database URLs, and Turso tokens in host secrets. Configure HTTPS at the host or reverse proxy. Do not serve this app from a static file host: the API is required to keep Turso tokens out of the browser.
+Remote access needs a public HTTPS origin and a Node host running this API. Put `APP_ORIGIN`, `SESSION_SECRET`, password hashes, dedicated web database URLs, and web database tokens in host secrets. Configure HTTPS at the host or reverse proxy. Do not serve this app from a static file host: the API is required to keep Turso tokens out of the browser.
 
 ### Render setup
 
-The repository includes `render.yaml` for a Frankfurt Node web service. In Render, create a Blueprint from `EskiDostum/kasa-web` on the `main` branch. Render builds and deploys each pushed commit. The Blueprint generates `SESSION_SECRET` and declares the Turso URLs, tokens, password hashes, and first-device setup codes as values to enter in Render; they are not populated in this repository. Enter them in the Render dashboard under the service's **Environment** settings (or when prompted during Blueprint creation); leave the Dodo values blank until that account is ready. `APP_ORIGIN` is derived from Render's service URL. Do not send live credentials in chat or commit them to GitHub.
+The repository includes `render.yaml` for a Frankfurt Node web service. In Render, create a Blueprint from `EskiDostum/kasa-web` on the `main` branch. Render builds and deploys each pushed commit. The Blueprint generates `SESSION_SECRET` and declares the web-only Turso URLs/tokens, password hashes, and first-device setup codes as values to enter in Render; they are not populated in this repository. Create new Turso databases specifically for the web app, run `security-schema.sql` in each, then enter their credentials under the service's **Environment** settings (or when prompted during Blueprint creation). Do not use the desktop database credentials. An account can be left without its web database until it is ready; in that case, its password hash can still be checked before the API reports the missing connection. `APP_ORIGIN` is derived from Render's service URL. Do not send live credentials in chat or commit them to GitHub.
 
-Before making the service available, set each configured account's password hash to a strong password that already unlocks that account's encrypted vault. Generate hashes locally with `node create-user-hash.js`; never put plaintext passwords, Turso tokens, or real `.env` files in GitHub. The existing temporary `123` password is not suitable for an internet facing service. Do not deploy until those account passwords have been changed and verified against the Turso vaults.
+Before making the service available, set each configured account's hash to a strong web master password using `node create-user-hash.js`; the first login creates an empty web vault encrypted by that password. Never put plaintext passwords, Turso tokens, or real `.env` files in GitHub.
 
 The deployment requires a Node web-service plan that stays available for the intended use. Render account connection, service creation, secret entry, and any plan charges must be completed in the Render dashboard by the owner.
 
@@ -56,7 +52,7 @@ MAC addresses cannot identify a browser over the public internet. The app instea
 
 This binds approval to a browser profile, not a physical machine or hardware-backed authenticator. A copied browser profile or malware running as the user may copy or use its key. It blocks password-only login from a new browser, but it is weaker than hardware-backed WebAuthn/passkeys. Do not treat a MAC address or this browser key as protection from malware on an already approved computer.
 
-The app does not create the security tables automatically. Run `security-schema.sql` in each account's Turso database before using the device flows. Before first deployment, create a unique setup code for each configured account and set `ALPER_DEVICE_SETUP_CODE`, `QORVENA_DEVICE_SETUP_CODE`, and later `DODO_DEVICE_SETUP_CODE` in the host's secret manager. Generate a code locally with:
+The app does not create tables automatically. Run `security-schema.sql` in each new web-only Turso database before using the device flows. Before first deployment, create a unique setup code for each configured account and set `ALPER_DEVICE_SETUP_CODE`, `QORVENA_DEVICE_SETUP_CODE`, and later `DODO_DEVICE_SETUP_CODE` in the host's secret manager. Generate a code locally with:
 
 ```text
 node -e "process.stdout.write(require('node:crypto').randomBytes(32).toString('base64url'))"
@@ -66,4 +62,4 @@ Keep these codes private. They are accepted only while that account has no regis
 
 ## Current rollout boundary
 
-This is an initial web conversion, not a production deployment. Account passwords are set through server secrets; the desktop password change dialog has not yet been ported. Account recovery, persistent sessions/rate limits, and independent backups/version history still need implementation before using it as the only password store. Device approval is browser-profile based and is not hardware-backed WebAuthn. The desktop app remains a separate client and should not be updated from this web scaffold until cross-client migration is deliberately verified.
+This is a standalone web vault, not a production deployment. Its database and credentials must remain separate from the desktop app. Account recovery, persistent sessions/rate limits, and independent backups/version history still need implementation before using it as the only password store. Device approval is browser-profile based and is not hardware-backed WebAuthn.

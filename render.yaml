@@ -18,25 +18,25 @@ services:
           envVarKey: RENDER_EXTERNAL_URL
       - key: SESSION_SECRET
         generateValue: true
-      - key: ALPER_TURSO_URL
+      - key: ALPER_WEB_TURSO_URL
         sync: false
-      - key: ALPER_TURSO_TOKEN
+      - key: ALPER_WEB_TURSO_TOKEN
         sync: false
       - key: ALPER_PASSWORD_HASH
         sync: false
       - key: ALPER_DEVICE_SETUP_CODE
         sync: false
-      - key: QORVENA_TURSO_URL
+      - key: QORVENA_WEB_TURSO_URL
         sync: false
-      - key: QORVENA_TURSO_TOKEN
+      - key: QORVENA_WEB_TURSO_TOKEN
         sync: false
       - key: QORVENA_PASSWORD_HASH
         sync: false
       - key: QORVENA_DEVICE_SETUP_CODE
         sync: false
-      - key: DODO_TURSO_URL
+      - key: DODO_WEB_TURSO_URL
         sync: false
-      - key: DODO_TURSO_TOKEN
+      - key: DODO_WEB_TURSO_TOKEN
         sync: false
       - key: DODO_PASSWORD_HASH
         sync: false

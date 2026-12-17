@@ -24,9 +24,9 @@ const deviceChallenges = new Map();
 const devicePairAttempts = new Map();
 const requestWindows = new Map();
 const users = {
-  alper: { id: "default", hash: process.env.ALPER_PASSWORD_HASH || "", url: process.env.ALPER_TURSO_URL || "", token: process.env.ALPER_TURSO_TOKEN || "", setupCode: process.env.ALPER_DEVICE_SETUP_CODE || "" },
-  "yarımgötdodo": { id: "user-yarim", hash: process.env.DODO_PASSWORD_HASH || "", url: process.env.DODO_TURSO_URL || "", token: process.env.DODO_TURSO_TOKEN || "", setupCode: process.env.DODO_DEVICE_SETUP_CODE || "" },
-  qorvena: { id: "user-qorvena", hash: process.env.QORVENA_PASSWORD_HASH || "", url: process.env.QORVENA_TURSO_URL || "", token: process.env.QORVENA_TURSO_TOKEN || "", setupCode: process.env.QORVENA_DEVICE_SETUP_CODE || "" }
+  alper: { id: "default", hash: process.env.ALPER_PASSWORD_HASH || "", url: process.env.ALPER_WEB_TURSO_URL || "", token: process.env.ALPER_WEB_TURSO_TOKEN || "", setupCode: process.env.ALPER_DEVICE_SETUP_CODE || "" },
+  "yarımgötdodo": { id: "user-yarim", hash: process.env.DODO_PASSWORD_HASH || "", url: process.env.DODO_WEB_TURSO_URL || "", token: process.env.DODO_WEB_TURSO_TOKEN || "", setupCode: process.env.DODO_DEVICE_SETUP_CODE || "" },
+  qorvena: { id: "user-qorvena", hash: process.env.QORVENA_PASSWORD_HASH || "", url: process.env.QORVENA_WEB_TURSO_URL || "", token: process.env.QORVENA_WEB_TURSO_TOKEN || "", setupCode: process.env.QORVENA_DEVICE_SETUP_CODE || "" }
 };
 
 function send(res, status, body, headers = {}) {
@@ -432,13 +432,11 @@ function validateRuntimeConfig() {
   if (Buffer.byteLength(SESSION_SECRET, "utf8") < 32 || SESSION_SECRET.toLowerCase().includes("replace-with")) throw new Error("Üretim SESSION_SECRET en az 32 rastgele byte olmalı.");
   for (const username of ["alper", "qorvena", "yarımgötdodo"]) {
     const user = users[username];
-    const values = [user.hash, user.url, user.token];
-    const configured = values.some(Boolean);
-    if (!configured && username === "yarımgötdodo") continue;
-    if (values.some(value => !value)) throw new Error(`${username} hesabının Turso URL/token/parola hash ayarları eksik.`);
+    const configured = [user.hash, user.url, user.token, user.setupCode].some(Boolean);
+    if (!configured) continue;
     if (!parsePasswordHash(user.hash)) throw new Error(`${username} hesabının parola hash biçimi geçersiz.`);
-    if (Buffer.byteLength(user.setupCode, "utf8") < 32) throw new Error(`${username} hesabı için en az 32 byte ilk cihaz kurulum kodu gerekli.`);
-    tursoEndpoint(user.url);
+    if (user.url) tursoEndpoint(user.url);
+    if ((user.setupCode || (user.url && user.token)) && Buffer.byteLength(user.setupCode, "utf8") < 32) throw new Error(`${username} hesabı için en az 32 byte ilk cihaz kurulum kodu gerekli.`);
   }
 }
 

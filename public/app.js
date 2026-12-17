@@ -2,7 +2,7 @@
 const $ = id => document.getElementById(id);
 const ITERATIONS = 600000;
 const IDLE_LOCK_MS = 10 * 60 * 1000;
-const DB_NAME = "kasa-web-local-v1";
+const DB_NAME = "kasa-web-local-v2";
 let db, user, vault = { Entries: [], Groups: ["Kişisel", "Alışveriş", "Aile", "Sosyal medya"] };
 let keyParts = null, snapshot = null, currentId = null, currentView = "all", currentGroup = "", clipboardTimer, toastTimer, idleTimer, pairingTimer, pairingRequest = null, syncing = false, masterPassword = "";
 
