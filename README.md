@@ -36,7 +36,7 @@ Remote access needs a public HTTPS origin and a Node host running this API. Put 
 
 The repository includes `render.yaml` for a Frankfurt Node web service. In Render, create a Blueprint from `EskiDostum/kasa-web` on the `main` branch. Render builds and deploys each pushed commit. The Blueprint generates `SESSION_SECRET` and declares the web-only Turso URLs/tokens, password hashes, and first-device setup codes as values to enter in Render; they are not populated in this repository. Create new Turso databases specifically for the web app, run `security-schema.sql` in each, then enter their credentials under the service's **Environment** settings (or when prompted during Blueprint creation). Do not use the desktop database credentials. An account can be left without its web database until it is ready; in that case, its password hash can still be checked before the API reports the missing connection. `APP_ORIGIN` is derived from Render's service URL. Do not send live credentials in chat or commit them to GitHub.
 
-Before making the service available, set each configured account's hash to a strong web master password using `node create-user-hash.js`; the first login creates an empty web vault encrypted by that password. Never put plaintext passwords, Turso tokens, or real `.env` files in GitHub.
+Before making the service available, set each configured account's hash to a strong web master password using `node create-user-hash.js`; the first login creates an empty web vault encrypted by that password. Never put plaintext passwords, Turso tokens, or real `.env` files in GitHub. For each existing web database, run `password-change-migration.sql` once before deploying the password-change feature. New databases get the `password_hash` column from `security-schema.sql`.
 
 The deployment requires a Node web-service plan that stays available for the intended use. Render account connection, service creation, secret entry, and any plan charges must be completed in the Render dashboard by the owner.
 
@@ -45,6 +45,10 @@ The HTTPS session cookie uses the `__Host-` prefix, `Secure`, `HttpOnly`, `SameS
 ## Local/offline behavior
 
 After a successful first online login, the browser caches the app shell and stores only encrypted vault payloads in IndexedDB. It can unlock and edit that device's cached vault while offline, then uploads pending changes when the API is reachable. If a new web database is empty, prior browser-local vault data is archived locally and not imported; the web vault starts empty. Concurrent edits show a choice between the device copy and the Turso copy; the unselected encrypted copy is retained in that browser's IndexedDB. Clearing browser storage or losing the device removes that device's offline copy; a fully synchronized Turso copy remains available on a newly configured device.
+
+## Changing the master password
+
+Use the in-app **Parolayı değiştir** action while online. First bring other devices online and let them synchronize; pending changes on another device may not be recoverable after rotation. The browser decrypts the current vault and encrypts it with a new random salt and the new password. The API verifies the current password, then updates the encrypted vault and its PBKDF2-SHA256 password verifier in one Turso row update. After a successful change, the stored verifier takes precedence over the Render `*_PASSWORD_HASH` value; that environment value remains the initial fallback if the database has no verifier. Existing sessions on other devices are invalidated, but their offline copies cannot be remotely erased and remain encrypted under the old password until replaced or cleared. Back up the vault row and verifier together; restoring an older database backup can restore the older password verifier and encrypted vault.
 
 ## Device access model
 

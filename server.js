@@ -100,6 +100,13 @@ function verifyPassword(password, value) {
     resolve(crypto.timingSafeEqual(actual, parsed.digest));
   }));
 }
+function createPasswordHash(password) {
+  const salt = crypto.randomBytes(16);
+  return new Promise((resolve, reject) => crypto.pbkdf2(password, salt, KDF_ITERATIONS, 32, "sha256", (err, digest) => {
+    if (err) return reject(err);
+    resolve(`pbkdf2-sha256$${KDF_ITERATIONS}$${salt.toString("base64")}$${digest.toString("base64")}`);
+  }));
+}
 const DUMMY_PASSWORD_HASH = "pbkdf2-sha256$600000$AAAAAAAAAAAAAAAAAAAAAA==$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
 function authorized(req) {
   const packed = cookie(req, sessionCookieName()).split(".");
@@ -141,6 +148,12 @@ async function fetchVault(user) {
   const rows = result.rows;
   if (!Array.isArray(rows) || !rows.length) return null;
   return { salt: cell(rows[0][0]), payload: cell(rows[0][1]), revision: Number(cell(rows[0][2])) };
+}
+async function getAccountPasswordHash(user) {
+  if (!user.url || !user.token) return user.hash;
+  const result = await sql(user, "SELECT password_hash FROM kasa_vault WHERE user_id = ?", [arg("text", user.id)]);
+  const storedHash = cell(result.rows?.[0]?.[0]);
+  return typeof storedHash === "string" && storedHash ? storedHash : user.hash;
 }
 function validDeviceId(value) { return typeof value === "string" && /^[A-Za-z0-9_-]{32,64}$/.test(value); }
 function validDeviceName(value) { return typeof value === "string" && value.trim().length > 0 && value.length <= 80; }
@@ -220,7 +233,7 @@ async function revokeDevice(user, deviceId) {
   await sql(user, "DELETE FROM kasa_device_pairings WHERE user_id=? AND device_id=?", [arg("text", user.id), arg("text", deviceId)]);
   return Number(result.affected_row_count) === 1;
 }
-async function writeVault(user, data) {
+function validateVaultPayload(data) {
   if (!data || typeof data.salt !== "string" || typeof data.payload !== "string" || !Number.isSafeInteger(data.expectedRevision) || data.expectedRevision < 0 || data.payload.length > 1500000) throw Object.assign(new Error("Geçersiz kasa verisi."), { status: 400 });
   const envelope = Buffer.from(data.payload, "base64");
   if (!envelope.length || envelope.toString("base64") !== data.payload) throw Object.assign(new Error("Kasa yükü base64 biçiminde değil."), { status: 400 });
@@ -233,6 +246,9 @@ async function writeVault(user, data) {
     const iv = Buffer.from(box.IV || "", "base64"), cipher = Buffer.from(box.Ciphertext || "", "base64"), mac = Buffer.from(box.MAC || "", "base64");
     if (iv.length !== 16 || cipher.length < 16 || cipher.length % 16 !== 0 || mac.length !== 32 || iv.toString("base64") !== box.IV || cipher.toString("base64") !== box.Ciphertext || mac.toString("base64") !== box.MAC) throw new Error();
   } catch { throw Object.assign(new Error("Kasa zarfı eksik veya bozuk."), { status: 400 }); }
+}
+async function writeVault(user, data) {
+  validateVaultPayload(data);
   let result;
   if (data.expectedRevision === 0) {
     result = await sql(user, "INSERT INTO kasa_vault(user_id,vault_salt,payload,revision) VALUES(?,?,?,1) ON CONFLICT(user_id) DO NOTHING", [arg("text", user.id), arg("text", data.salt), arg("text", data.payload)]);
@@ -242,6 +258,15 @@ async function writeVault(user, data) {
   if (Number(result.affected_row_count) !== 1) return { conflict: true, current: await fetchVault(user) };
   const verified = await fetchVault(user);
   if (!verified || verified.revision !== data.expectedRevision + 1 || verified.salt !== data.salt || verified.payload !== data.payload) throw Object.assign(new Error("Turso yazımı sonrası doğrulama başarısız oldu."), { status: 502 });
+  return { conflict: false, current: verified };
+}
+async function rotateVaultPassword(user, data, passwordHash) {
+  validateVaultPayload(data);
+  if (data.expectedRevision < 1) throw Object.assign(new Error("Önce kasa bulutla eşitlenmeli."), { status: 409 });
+  const result = await sql(user, "UPDATE kasa_vault SET vault_salt=?,payload=?,revision=revision+1,password_hash=? WHERE user_id=? AND revision=?", [arg("text", data.salt), arg("text", data.payload), arg("text", passwordHash), arg("text", user.id), arg("integer", data.expectedRevision)]);
+  if (Number(result.affected_row_count) !== 1) return { conflict: true, current: await fetchVault(user) };
+  const verified = await fetchVault(user);
+  if (!verified || verified.revision !== data.expectedRevision + 1 || verified.salt !== data.salt || verified.payload !== data.payload) throw Object.assign(new Error("Parola değişikliği sonrası kasa doğrulanamadı."), { status: 502 });
   return { conflict: false, current: verified };
 }
 function staticFile(res, pathname) {
@@ -279,7 +304,8 @@ const server = http.createServer(async (req, res) => {
       pruneLoginFailures(now);
       const record = loginFailures.get(bucket) || { count: 0, until: 0 };
       if (record.until > now) return send(res, 429, { error: "Çok fazla başarısız kurulum denemesi. Daha sonra tekrar dene." });
-      const passwordOk = await verifyPassword(password, user ? user.hash : DUMMY_PASSWORD_HASH);
+      const passwordHash = user ? await getAccountPasswordHash(user) : DUMMY_PASSWORD_HASH;
+      const passwordOk = await verifyPassword(password, passwordHash);
       if (!user || !passwordOk || !secretMatches(user.setupCode, body.setupCode)) { record.count++; record.lastAttempt = now; if (record.count >= 6) { record.count = 0; record.until = now + 5 * 60 * 1000; } loginFailures.set(bucket, record); return send(res, 401, { error: "İlk cihaz kurulumu doğrulanamadı." }); }
       if (!validDeviceId(body.deviceId) || !validDeviceName(body.deviceName) || !importDevicePublicKey(body.publicKey) || !consumeDeviceChallenge(body.challengeId, username, body.deviceId, "bootstrap", body.signature, body.publicKey)) { record.count++; record.lastAttempt = now; if (record.count >= 6) { record.count = 0; record.until = now + 5 * 60 * 1000; } loginFailures.set(bucket, record); return send(res, 401, { error: "İlk cihaz kurulumu doğrulanamadı." }); }
       loginFailures.delete(bucket);
@@ -315,7 +341,8 @@ const server = http.createServer(async (req, res) => {
       pruneLoginFailures(now);
       const record = loginFailures.get(bucket) || { count: 0, until: 0 };
       if (record.until > Date.now()) return send(res, 429, { error: "Çok fazla başarısız giriş. Birkaç dakika sonra tekrar dene." });
-      const passwordOk = await verifyPassword(password, user ? user.hash : DUMMY_PASSWORD_HASH);
+      const passwordHash = user ? await getAccountPasswordHash(user) : DUMMY_PASSWORD_HASH;
+      const passwordOk = await verifyPassword(password, passwordHash);
       if (!user || !passwordOk) {
         record.count += 1; record.lastAttempt = now; if (record.count >= 6) { record.count = 0; record.until = now + 5 * 60 * 1000; }
         loginFailures.set(bucket, record);
@@ -345,6 +372,29 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, { ok: true }, { "Set-Cookie": `${sessionCookieName()}=; ${cookieFlags(0)}` });
     }
     const auth = authorized(req);
+    if (req.method === "POST" && url.pathname === "/api/password/change") {
+      if (!auth) return send(res, 401, { error: "Oturum açılmalı." });
+      const body = await bodyJson(req), account = users[auth.username];
+      const currentPassword = typeof body.currentPassword === "string" ? body.currentPassword : "";
+      const newPassword = typeof body.newPassword === "string" ? body.newPassword : "";
+      if (newPassword.length < 12 || newPassword.length > 1024 || newPassword === currentPassword) return send(res, 400, { error: "Yeni parola en az 12 karakter olmalı ve mevcut paroladan farklı olmalı." });
+      const bucket = clientAddress(req) + ":password-change:" + auth.username, now = Date.now();
+      pruneLoginFailures(now);
+      const failures = loginFailures.get(bucket) || { count: 0, until: 0 };
+      if (failures.until > now) return send(res, 429, { error: "Çok fazla başarısız parola değişikliği denemesi. Birkaç dakika sonra tekrar dene." });
+      const currentHash = await getAccountPasswordHash(account);
+      if (!await verifyPassword(currentPassword, currentHash)) {
+        failures.count++; failures.lastAttempt = now;
+        if (failures.count >= 6) { failures.count = 0; failures.until = now + 5 * 60 * 1000; }
+        loginFailures.set(bucket, failures);
+        return send(res, 401, { error: "Mevcut parola doğrulanamadı." });
+      }
+      const result = await rotateVaultPassword(account, body, await createPasswordHash(newPassword));
+      if (result.conflict) return send(res, 409, { error: "Kasa bu sırada başka bir cihazda değiştirildi; yeniden eşitleyip tekrar dene.", revision: result.current?.revision ?? null });
+      loginFailures.delete(bucket);
+      for (const [sid, session] of sessions) if (session.username === auth.username && session !== auth) sessions.delete(sid);
+      return send(res, 200, { revision: result.current.revision });
+    }
     if (req.method === "GET" && url.pathname === "/api/devices") {
       if (!auth) return send(res, 401, { error: "Oturum açılmalı." });
       return send(res, 200, { currentDeviceId: auth.deviceId, devices: await listDevices(users[auth.username]) });
@@ -356,7 +406,7 @@ const server = http.createServer(async (req, res) => {
       pruneLoginFailures(now);
       const failures = loginFailures.get(bucket) || { count: 0, until: 0 };
       if (failures.until > now) return send(res, 429, { error: "Çok fazla başarısız cihaz onayı. Birkaç dakika sonra tekrar dene." });
-      const passwordOk = await verifyPassword(body.password, account.hash);
+      const passwordOk = await verifyPassword(body.password, await getAccountPasswordHash(account));
       const code = typeof body.code === "string" ? body.code.trim() : "";
       if (!passwordOk) {
         failures.count++; failures.lastAttempt = now;
@@ -389,7 +439,7 @@ const server = http.createServer(async (req, res) => {
       pruneLoginFailures(now);
       const failures = loginFailures.get(bucket) || { count: 0, until: 0 };
       if (failures.until > now) return send(res, 429, { error: "Çok fazla başarısız cihaz işlemi. Birkaç dakika sonra tekrar dene." });
-      if (!await verifyPassword(body.password, account.hash)) {
+      if (!await verifyPassword(body.password, await getAccountPasswordHash(account))) {
         failures.count++; failures.lastAttempt = now;
         if (failures.count >= 6) { failures.count = 0; failures.until = now + 5 * 60 * 1000; }
         loginFailures.set(bucket, failures);
@@ -445,4 +495,4 @@ if (require.main === module) {
   validateRuntimeConfig();
   server.listen(PORT, HOST, () => console.log(`Kasa Web API listening on ${HOST}:${PORT}`));
 }
-module.exports = { server, verifyPassword, parsePasswordHash, writeVault, validateRuntimeConfig };
+module.exports = { server, verifyPassword, parsePasswordHash, createPasswordHash, getAccountPasswordHash, rotateVaultPassword, writeVault, validateRuntimeConfig };

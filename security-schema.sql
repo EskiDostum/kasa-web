@@ -5,7 +5,8 @@ CREATE TABLE IF NOT EXISTS kasa_vault (
   user_id TEXT PRIMARY KEY NOT NULL,
   vault_salt TEXT NOT NULL,
   payload TEXT NOT NULL,
-  revision INTEGER NOT NULL CHECK (revision >= 1)
+  revision INTEGER NOT NULL CHECK (revision >= 1),
+  password_hash TEXT
 );
 
 CREATE TABLE IF NOT EXISTS kasa_devices (
