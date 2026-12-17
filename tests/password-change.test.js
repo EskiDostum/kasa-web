@@ -32,13 +32,16 @@ test("vault and password verifier update in one revision-checked SQL statement",
   const payload = Buffer.from(JSON.stringify({ Version: 2, KdfIterations: 600000, IV: iv, Ciphertext: iv, MAC: Buffer.alloc(32).toString("base64") })).toString("base64");
   const passwordHash = "pbkdf2-sha256$600000$AAAAAAAAAAAAAAAAAAAAAA==$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
   const sqlCalls = [];
+  let updated = false;
   const originalFetch = global.fetch;
   global.fetch = async (url, options) => {
     const statement = JSON.parse(options.body).requests[0].stmt;
     sqlCalls.push(statement);
-    const result = sqlCalls.length === 1
-      ? { affected_row_count: 1, rows: [] }
-      : { affected_row_count: 0, rows: [[text(salt), text(payload), { type: "integer", value: "4" }]] };
+    let result;
+    if (statement.sql.startsWith("SELECT vault_salt")) result = { affected_row_count: 0, rows: [[text(salt), text(payload), { type: "integer", value: updated ? "4" : "3" }]] };
+    else if (statement.sql.startsWith("SELECT password_hash")) result = { affected_row_count: 0, rows: [[text(passwordHash)]] };
+    else if (statement.sql.startsWith("UPDATE kasa_vault")) { updated = true; result = { affected_row_count: 1, rows: [] }; }
+    else result = { affected_row_count: 1, rows: [] };
     return { ok: true, json: async () => ({ results: [{ type: "ok", response: { result } }] }) };
   };
   t.after(() => { global.fetch = originalFetch; });
@@ -52,8 +55,9 @@ test("vault and password verifier update in one revision-checked SQL statement",
   assert.equal(result.conflict, false);
   assert.equal(result.current.revision, 4);
   assert.equal(Object.hasOwn(result.current, "passwordHash"), false);
-  assert.match(sqlCalls[0].sql, /SET vault_salt=\?,payload=\?,revision=revision\+1,password_hash=\?/);
-  assert.deepEqual(sqlCalls[0].args.map(arg => arg.value), [salt, payload, passwordHash, "default", "3"]);
+  const updateCall = sqlCalls.find(call => call.sql.startsWith("UPDATE kasa_vault"));
+  assert.match(updateCall.sql, /SET vault_salt=\?,payload=\?,revision=revision\+1,password_hash=\?/);
+  assert.deepEqual(updateCall.args.map(arg => arg.value), [salt, payload, passwordHash, "default", "3"]);
 });
 
 test("concurrent vault changes prevent password verifier rotation", async t => {
@@ -61,11 +65,12 @@ test("concurrent vault changes prevent password verifier rotation", async t => {
   const payload = Buffer.from(JSON.stringify({ Version: 2, KdfIterations: 600000, IV: Buffer.alloc(16).toString("base64"), Ciphertext: Buffer.alloc(16).toString("base64"), MAC: Buffer.alloc(32).toString("base64") })).toString("base64");
   let callCount = 0;
   const originalFetch = global.fetch;
-  global.fetch = async () => {
+  global.fetch = async (url, options) => {
+    const statement = JSON.parse(options.body).requests[0].stmt;
     callCount++;
-    const result = callCount === 1
-      ? { affected_row_count: 0, rows: [] }
-      : { affected_row_count: 0, rows: [[text(salt), text(payload), { type: "integer", value: "4" }]] };
+    const result = statement.sql.startsWith("SELECT vault_salt")
+      ? { affected_row_count: 0, rows: [[text(salt), text(payload), { type: "integer", value: "4" }]] }
+      : { affected_row_count: 0, rows: [] };
     return { ok: true, json: async () => ({ results: [{ type: "ok", response: { result } }] }) };
   };
   t.after(() => { global.fetch = originalFetch; });

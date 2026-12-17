@@ -54,6 +54,22 @@ function pruneLoginFailures(now) {
     for (let i = 0; i <= oldest.length - MAX_LOGIN_FAILURES; i++) loginFailures.delete(oldest[i][0]);
   }
 }
+async function loadPersistentFailure(user, bucket) {
+  if (!user?.url || !user.token) return null;
+  try {
+    const result = await sql(user, "SELECT failures,until_ms,last_attempt_ms FROM kasa_login_failures WHERE bucket=?", [arg("text", bucket)]);
+    const row = result.rows?.[0];
+    return row ? { count: Number(cell(row[0]) || 0), until: Number(cell(row[1]) || 0), lastAttempt: Number(cell(row[2]) || 0) } : null;
+  } catch { return null; }
+}
+async function savePersistentFailure(user, bucket, record) {
+  if (!user?.url || !user.token) return;
+  try { await sql(user, "INSERT INTO kasa_login_failures(bucket,failures,until_ms,last_attempt_ms) VALUES(?,?,?,?) ON CONFLICT(bucket) DO UPDATE SET failures=excluded.failures,until_ms=excluded.until_ms,last_attempt_ms=excluded.last_attempt_ms", [arg("text", bucket), arg("integer", record.count), arg("integer", record.until || 0), arg("integer", record.lastAttempt || 0)]); } catch {}
+}
+async function deletePersistentFailure(user, bucket) {
+  if (!user?.url || !user.token) return;
+  try { await sql(user, "DELETE FROM kasa_login_failures WHERE bucket=?", [arg("text", bucket)]); } catch {}
+}
 function allowRequestWindow(key, limit, windowMs, now = Date.now()) {
   for (const [entry, record] of requestWindows) if (record.until <= now) requestWindows.delete(entry);
   while (requestWindows.size >= 1024 && !requestWindows.has(key)) requestWindows.delete(requestWindows.keys().next().value);
@@ -108,17 +124,37 @@ function createPasswordHash(password) {
   }));
 }
 const DUMMY_PASSWORD_HASH = "pbkdf2-sha256$600000$AAAAAAAAAAAAAAAAAAAAAA==$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
-function authorized(req) {
+async function authorized(req) {
   const packed = cookie(req, sessionCookieName()).split(".");
   if (packed.length !== 2) return null;
   const [sid, signature] = packed;
   if (!/^[A-Za-z0-9_-]{43}$/.test(sid) || !/^[A-Za-z0-9_-]{43}$/.test(signature)) return null;
   const expected = crypto.createHmac("sha256", SESSION_SECRET).update(sid).digest("base64url");
   if (signature.length !== expected.length || !crypto.timingSafeEqual(Buffer.from(signature), Buffer.from(expected))) return null;
-  const session = sessions.get(sid);
   const now = Date.now();
-  if (!session || session.expires < now || session.createdAt + ABSOLUTE_SESSION_MS < now) { sessions.delete(sid); return null; }
-  session.expires = Math.min(now + SESSION_MS, session.createdAt + ABSOLUTE_SESSION_MS);
+  let session = sessions.get(sid);
+  if (!session) {
+    for (const account of Object.values(users)) {
+      if (!account.url || !account.token) continue;
+      try {
+        const result = await sql(account, "SELECT user_id,username,device_id,created_at,expires_at,absolute_expires_at FROM kasa_sessions WHERE sid=?", [arg("text", sid)]);
+        const row = result.rows?.[0];
+        if (row) {
+          session = { username: cell(row[1]), userId: cell(row[0]), deviceId: cell(row[2]), createdAt: Number(cell(row[3])), expires: Number(cell(row[4])), absoluteExpires: Number(cell(row[5])) };
+          sessions.set(sid, session);
+          break;
+        }
+      } catch {}
+    }
+  }
+  if (!session || session.expires < now || (session.absoluteExpires ?? session.createdAt + ABSOLUTE_SESSION_MS) < now) { sessions.delete(sid); return null; }
+  session.expires = Math.min(now + SESSION_MS, session.absoluteExpires ?? session.createdAt + ABSOLUTE_SESSION_MS);
+  if (session.userId) {
+    const account = Object.values(users).find(value => value.id === session.userId);
+    if (account?.url && account?.token) {
+      try { await sql(account, "UPDATE kasa_sessions SET expires_at=? WHERE sid=?", [arg("integer", session.expires), arg("text", sid)]); } catch {}
+    }
+  }
   return session;
 }
 function tursoEndpoint(value) {
@@ -148,6 +184,19 @@ async function fetchVault(user) {
   const rows = result.rows;
   if (!Array.isArray(rows) || !rows.length) return null;
   return { salt: cell(rows[0][0]), payload: cell(rows[0][1]), revision: Number(cell(rows[0][2])) };
+}
+async function saveVaultHistory(user, vault, passwordHash) {
+  await sql(user, "INSERT INTO kasa_vault_history(user_id,revision,vault_salt,payload,password_hash) VALUES(?,?,?,?,?) ON CONFLICT(user_id,revision) DO UPDATE SET vault_salt=excluded.vault_salt,payload=excluded.payload,password_hash=excluded.password_hash,created_at=CURRENT_TIMESTAMP", [arg("text", user.id), arg("integer", vault.revision), arg("text", vault.salt), arg("text", vault.payload), arg("text", passwordHash || "")]);
+  await sql(user, "DELETE FROM kasa_vault_history WHERE user_id=? AND revision NOT IN (SELECT revision FROM kasa_vault_history WHERE user_id=? ORDER BY revision DESC LIMIT 50)", [arg("text", user.id), arg("text", user.id)]);
+}
+async function fetchVaultHistory(user) {
+  const result = await sql(user, "SELECT revision,created_at FROM kasa_vault_history WHERE user_id=? ORDER BY revision DESC LIMIT 50", [arg("text", user.id)]);
+  return (result.rows || []).map(row => ({ revision: Number(cell(row[0])), createdAt: cell(row[1]) }));
+}
+async function fetchHistorySnapshot(user, revision) {
+  const result = await sql(user, "SELECT revision,vault_salt,payload,password_hash FROM kasa_vault_history WHERE user_id=? AND revision=?", [arg("text", user.id), arg("integer", revision)]);
+  const row = result.rows?.[0];
+  return row ? { revision: Number(cell(row[0])), salt: cell(row[1]), payload: cell(row[2]), passwordHash: cell(row[3]) } : null;
 }
 async function getAccountPasswordHash(user) {
   if (!user.url || !user.token) return user.hash;
@@ -253,6 +302,9 @@ async function writeVault(user, data) {
   if (data.expectedRevision === 0) {
     result = await sql(user, "INSERT INTO kasa_vault(user_id,vault_salt,payload,revision) VALUES(?,?,?,1) ON CONFLICT(user_id) DO NOTHING", [arg("text", user.id), arg("text", data.salt), arg("text", data.payload)]);
   } else {
+    const current = await fetchVault(user);
+    if (!current || current.revision !== data.expectedRevision) return { conflict: true, current };
+    await saveVaultHistory(user, current, await getAccountPasswordHash(user));
     result = await sql(user, "UPDATE kasa_vault SET vault_salt=?,payload=?,revision=revision+1 WHERE user_id=? AND revision=?", [arg("text", data.salt), arg("text", data.payload), arg("text", user.id), arg("integer", data.expectedRevision)]);
   }
   if (Number(result.affected_row_count) !== 1) return { conflict: true, current: await fetchVault(user) };
@@ -263,6 +315,9 @@ async function writeVault(user, data) {
 async function rotateVaultPassword(user, data, passwordHash) {
   validateVaultPayload(data);
   if (data.expectedRevision < 1) throw Object.assign(new Error("Önce kasa bulutla eşitlenmeli."), { status: 409 });
+  const current = await fetchVault(user);
+  if (!current || current.revision !== data.expectedRevision) return { conflict: true, current };
+  await saveVaultHistory(user, current, await getAccountPasswordHash(user));
   const result = await sql(user, "UPDATE kasa_vault SET vault_salt=?,payload=?,revision=revision+1,password_hash=? WHERE user_id=? AND revision=?", [arg("text", data.salt), arg("text", data.payload), arg("text", passwordHash), arg("text", user.id), arg("integer", data.expectedRevision)]);
   if (Number(result.affected_row_count) !== 1) return { conflict: true, current: await fetchVault(user) };
   const verified = await fetchVault(user);
@@ -340,38 +395,51 @@ const server = http.createServer(async (req, res) => {
       const now = Date.now();
       pruneLoginFailures(now);
       const record = loginFailures.get(bucket) || { count: 0, until: 0 };
-      if (record.until > Date.now()) return send(res, 429, { error: "Çok fazla başarısız giriş. Birkaç dakika sonra tekrar dene." });
+      const persistentRecord = user ? await loadPersistentFailure(user, bucket) : null;
+      if (persistentRecord && persistentRecord.lastAttempt > (record.lastAttempt || 0)) loginFailures.set(bucket, persistentRecord);
+      const effectiveRecord = loginFailures.get(bucket) || record;
+      if (effectiveRecord.until > now) return send(res, 429, { error: "Çok fazla başarısız giriş. Birkaç dakika sonra tekrar dene." });
       const passwordHash = user ? await getAccountPasswordHash(user) : DUMMY_PASSWORD_HASH;
       const passwordOk = await verifyPassword(password, passwordHash);
       if (!user || !passwordOk) {
-        record.count += 1; record.lastAttempt = now; if (record.count >= 6) { record.count = 0; record.until = now + 5 * 60 * 1000; }
-        loginFailures.set(bucket, record);
+        effectiveRecord.count += 1; effectiveRecord.lastAttempt = now; if (effectiveRecord.count >= 6) { effectiveRecord.count = 0; effectiveRecord.until = now + 5 * 60 * 1000; }
+        loginFailures.set(bucket, effectiveRecord);
+        if (user) await savePersistentFailure(user, bucket, effectiveRecord);
         return send(res, 401, { error: "Kullanıcı adı veya parola hatalı." });
       }
       if (!validDeviceId(body.deviceId)) return send(res, 401, { error: "Kullanıcı adı, parola veya onaylı cihaz doğrulanamadı." });
       const device = await fetchDevice(user, body.deviceId);
       if (!device || !consumeDeviceChallenge(body.challengeId, username, body.deviceId, "login", body.signature, device.publicKey)) {
-        record.count += 1; record.lastAttempt = now; if (record.count >= 6) { record.count = 0; record.until = now + 5 * 60 * 1000; }
-        loginFailures.set(bucket, record);
+        effectiveRecord.count += 1; effectiveRecord.lastAttempt = now; if (effectiveRecord.count >= 6) { effectiveRecord.count = 0; effectiveRecord.until = now + 5 * 60 * 1000; }
+        loginFailures.set(bucket, effectiveRecord);
+        await savePersistentFailure(user, bucket, effectiveRecord);
         return send(res, 401, { error: "Kullanıcı adı, parola veya onaylı cihaz doğrulanamadı." });
       }
       await sql(user, "UPDATE kasa_devices SET last_used_at=CURRENT_TIMESTAMP WHERE user_id=? AND device_id=?", [arg("text", user.id), arg("text", body.deviceId)]);
       loginFailures.delete(bucket);
+      await deletePersistentFailure(user, bucket);
       if (!SESSION_SECRET || SESSION_SECRET.length < 32) return send(res, 503, { error: "Sunucu oturum anahtarı yapılandırılmamış." });
       for (const [sid, session] of sessions) if (session.expires < now || session.createdAt + ABSOLUTE_SESSION_MS < now) sessions.delete(sid);
       const userSessions = [...sessions.entries()].filter(([, session]) => session.username === username);
       while (userSessions.length >= 10) { const [sid] = userSessions.shift(); sessions.delete(sid); }
       while (sessions.size >= MAX_SESSIONS) sessions.delete(sessions.keys().next().value);
       const sid = crypto.randomBytes(32).toString("base64url");
-      sessions.set(sid, { username, userId: user.id, deviceId: body.deviceId, createdAt: now, expires: now + SESSION_MS });
+      const absoluteExpires = now + ABSOLUTE_SESSION_MS;
+      const session = { username, userId: user.id, deviceId: body.deviceId, createdAt: now, expires: now + SESSION_MS, absoluteExpires };
+      sessions.set(sid, session);
+      try { await sql(user, "INSERT INTO kasa_sessions(sid,user_id,username,device_id,created_at,expires_at,absolute_expires_at) VALUES(?,?,?,?,?,?,?)", [arg("text", sid), arg("text", user.id), arg("text", username), arg("text", body.deviceId), arg("integer", now), arg("integer", session.expires), arg("integer", absoluteExpires)]); } catch {}
       const signature = crypto.createHmac("sha256", SESSION_SECRET).update(sid).digest("base64url");
       return send(res, 200, { username, userId: user.id }, { "Set-Cookie": `${sessionCookieName()}=${encodeURIComponent(sid + "." + signature)}; ${cookieFlags()}` });
     }
     if (req.method === "POST" && url.pathname === "/api/logout") {
-      const auth = authorized(req); if (auth) sessions.forEach((v, k) => { if (v === auth) sessions.delete(k); });
+      const auth = await authorized(req);
+      if (auth) {
+        sessions.forEach((v, k) => { if (v === auth) sessions.delete(k); });
+        try { await sql(users[auth.username], "DELETE FROM kasa_sessions WHERE sid=?", [arg("text", cookie(req, sessionCookieName()).split(".")[0])]); } catch {}
+      }
       return send(res, 200, { ok: true }, { "Set-Cookie": `${sessionCookieName()}=; ${cookieFlags(0)}` });
     }
-    const auth = authorized(req);
+    const auth = await authorized(req);
     if (req.method === "POST" && url.pathname === "/api/password/change") {
       if (!auth) return send(res, 401, { error: "Oturum açılmalı." });
       const body = await bodyJson(req), account = users[auth.username];
@@ -393,7 +461,32 @@ const server = http.createServer(async (req, res) => {
       if (result.conflict) return send(res, 409, { error: "Kasa bu sırada başka bir cihazda değiştirildi; yeniden eşitleyip tekrar dene.", revision: result.current?.revision ?? null });
       loginFailures.delete(bucket);
       for (const [sid, session] of sessions) if (session.username === auth.username && session !== auth) sessions.delete(sid);
+      try { await sql(account, "DELETE FROM kasa_sessions WHERE username=? AND sid<>?", [arg("text", auth.username), arg("text", cookie(req, sessionCookieName()).split(".")[0])]); } catch {}
       return send(res, 200, { revision: result.current.revision });
+    }
+    if (req.method === "POST" && url.pathname === "/api/account/recover") {
+      const body = await bodyJson(req, 8192), username = typeof body.username === "string" ? body.username.toLocaleLowerCase("tr-TR").trim() : "";
+      const account = Object.hasOwn(users, username) ? users[username] : null;
+      const password = typeof body.password === "string" ? body.password : "";
+      const bucket = clientAddress(req) + ":account-recovery:" + username, now = Date.now();
+      pruneLoginFailures(now);
+      const failures = loginFailures.get(bucket) || { count: 0, until: 0 };
+      if (failures.until > now) return send(res, 429, { error: "Çok fazla kurtarma denemesi. Birkaç dakika sonra tekrar dene." });
+      const hash = account ? await getAccountPasswordHash(account) : DUMMY_PASSWORD_HASH;
+      if (!account || !await verifyPassword(password, hash) || !secretMatches(account.setupCode, body.setupCode)) {
+        failures.count++; failures.lastAttempt = now;
+        if (failures.count >= 6) { failures.count = 0; failures.until = now + 5 * 60 * 1000; }
+        loginFailures.set(bucket, failures);
+        return send(res, 401, { error: "Kurtarma bilgileri doğrulanamadı." });
+      }
+      const count = await deviceCount(account);
+      await sql(account, "DELETE FROM kasa_devices WHERE user_id=?", [arg("text", account.id)]);
+      await sql(account, "DELETE FROM kasa_device_pairings WHERE user_id=?", [arg("text", account.id)]);
+      await sql(account, "DELETE FROM kasa_sessions WHERE user_id=?", [arg("text", account.id)]);
+      await sql(account, "INSERT INTO kasa_account_recovery(id,user_id,device_count,note) VALUES(?,?,?,?)", [arg("text", crypto.randomBytes(24).toString("base64url")), arg("text", account.id), arg("integer", count), arg("text", "Setup code account recovery completed")]);
+      for (const [sid, session] of sessions) if (session.username === username) sessions.delete(sid);
+      loginFailures.delete(bucket);
+      return send(res, 200, { recovered: true });
     }
     if (req.method === "GET" && url.pathname === "/api/devices") {
       if (!auth) return send(res, 401, { error: "Oturum açılmalı." });
@@ -450,12 +543,41 @@ const server = http.createServer(async (req, res) => {
       if (await deviceCount(account) < 2) return send(res, 409, { error: "Hesapta en az bir onaylı cihaz kalmalı." });
       if (!await revokeDevice(account, body.deviceId)) return send(res, 404, { error: "Cihaz bulunamadı." });
       for (const [sid, session] of sessions) if (session.username === auth.username && session.deviceId === body.deviceId) sessions.delete(sid);
+      try { await sql(account, "DELETE FROM kasa_sessions WHERE user_id=? AND device_id=?", [arg("text", account.id), arg("text", body.deviceId)]); } catch {}
       return send(res, 200, { revoked: true });
     }
     if (req.method === "GET" && url.pathname === "/api/vault") {
       if (!auth) return send(res, 401, { error: "Oturum açılmalı." });
       const remote = await fetchVault(users[auth.username]);
       return send(res, 200, { userId: auth.userId, vault: remote });
+    }
+    if (req.method === "GET" && url.pathname === "/api/vault/history") {
+      if (!auth) return send(res, 401, { error: "Oturum açılmalı." });
+      return send(res, 200, { history: await fetchVaultHistory(users[auth.username]) });
+    }
+    if (req.method === "POST" && url.pathname === "/api/vault/history/restore") {
+      if (!auth) return send(res, 401, { error: "Oturum açılmalı." });
+      const body = await bodyJson(req), account = users[auth.username];
+      const revision = Number(body.revision);
+      if (!Number.isSafeInteger(revision) || revision < 1) return send(res, 400, { error: "Geçersiz sürüm." });
+      const historic = await fetchHistorySnapshot(account, revision);
+      if (!historic) return send(res, 404, { error: "Sürüm bulunamadı." });
+      const current = await fetchVault(account);
+      if (!current || current.revision !== body.expectedRevision) return send(res, 409, { error: "Kasa sürümü değişmiş; yenileyip tekrar dene." });
+      await saveVaultHistory(account, current, await getAccountPasswordHash(account));
+      const result = await sql(account, "UPDATE kasa_vault SET vault_salt=?,payload=?,revision=revision+1 WHERE user_id=? AND revision=?", [arg("text", historic.salt), arg("text", historic.payload), arg("text", account.id), arg("integer", current.revision)]);
+      if (Number(result.affected_row_count) !== 1) return send(res, 409, { error: "Sürüm geri alınamadı." });
+      const restored = await fetchVault(account);
+      if (!restored) return send(res, 502, { error: "Geri alınan sürüm doğrulanamadı." });
+      return send(res, 200, { vault: restored });
+    }
+    if (req.method === "POST" && url.pathname === "/api/vault/history/snapshot") {
+      if (!auth) return send(res, 401, { error: "Oturum açılmalı." });
+      const body = await bodyJson(req);
+      const revision = Number(body.revision);
+      const historic = await fetchHistorySnapshot(users[auth.username], revision);
+      if (!historic) return send(res, 404, { error: "Sürüm bulunamadı." });
+      return send(res, 200, { vault: { salt: historic.salt, payload: historic.payload, revision: historic.revision } });
     }
     if (req.method === "PUT" && url.pathname === "/api/vault") {
       if (!auth) return send(res, 401, { error: "Oturum açılmalı." });
