@@ -44,7 +44,7 @@ The HTTPS session cookie uses the `__Host-` prefix, `Secure`, `HttpOnly`, `SameS
 
 ## Local/offline behavior
 
-After a successful first online login, the browser caches the app shell and stores only encrypted vault payloads in IndexedDB. It can unlock and edit that device's cached vault while offline, then uploads pending changes when the API is reachable. Concurrent edits show a choice between the device copy and the Turso copy; the unselected encrypted copy is retained in that browser's IndexedDB. Clearing browser storage or losing the device removes that device's offline copy; a fully synchronized Turso copy remains available on a newly configured device.
+After a successful first online login, the browser caches the app shell and stores only encrypted vault payloads in IndexedDB. It can unlock and edit that device's cached vault while offline, then uploads pending changes when the API is reachable. If a new web database is empty, prior browser-local vault data is archived locally and not imported; the web vault starts empty. Concurrent edits show a choice between the device copy and the Turso copy; the unselected encrypted copy is retained in that browser's IndexedDB. Clearing browser storage or losing the device removes that device's offline copy; a fully synchronized Turso copy remains available on a newly configured device.
 
 ## Device access model
 
