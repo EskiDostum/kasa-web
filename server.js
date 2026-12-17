@@ -252,7 +252,8 @@ function staticFile(res, pathname) {
   fs.readFile(full, (err, data) => {
     if (err) { res.writeHead(404); return res.end(); }
     const type = file.endsWith(".js") ? "text/javascript; charset=utf-8" : file.endsWith(".css") ? "text/css; charset=utf-8" : file.endsWith(".webmanifest") ? "application/manifest+json; charset=utf-8" : "text/html; charset=utf-8";
-    const headers = { "Content-Type": type, "Cache-Control": file === "index.html" ? "no-cache" : "public, max-age=3600", ...securityHeaders() };
+    const revalidate = ["index.html", "app.js", "sw.js"].includes(file);
+    const headers = { "Content-Type": type, "Cache-Control": revalidate ? "no-cache" : "public, max-age=3600", ...securityHeaders() };
     res.writeHead(200, headers);
     res.end(data);
   });
