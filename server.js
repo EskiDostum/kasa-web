@@ -93,8 +93,8 @@ function allowPairRequest(key, now) {
 }
 function bodyJson(req, max = 2 * 1024 * 1024) {
   return new Promise((resolve, reject) => {
-    let size = 0, chunks = [];
-    req.on("data", chunk => { size += chunk.length; if (size > max) { reject(Object.assign(new Error("İstek boyutu sınırı aşıldı."), { status: 413 })); req.destroy(); } else chunks.push(chunk); });
+    let size = 0, chunks = [], rejected = false;
+    req.on("data", chunk => { size += chunk.length; if (size > max) { if (!rejected) { rejected = true; reject(Object.assign(new Error("İstek boyutu sınırı aşıldı."), { status: 413 })); } return; } chunks.push(chunk); });
     req.on("end", () => { try { resolve(JSON.parse(Buffer.concat(chunks).toString("utf8"))); } catch { reject(Object.assign(new Error("Geçersiz JSON."), { status: 400 })); } });
     req.on("error", reject);
   });
@@ -625,4 +625,4 @@ if (require.main === module) {
   validateRuntimeConfig();
   server.listen(PORT, HOST, () => console.log(`Kasa Web API listening on ${HOST}:${PORT}`));
 }
-module.exports = { server, verifyPassword, parsePasswordHash, createPasswordHash, getAccountPasswordHash, canRestoreHistorySnapshot, fetchHistorySnapshot, rotateVaultPassword, writeVault, tursoEndpoint, checkOrigin, validateRuntimeConfig };
+module.exports = { server, verifyPassword, parsePasswordHash, createPasswordHash, getAccountPasswordHash, canRestoreHistorySnapshot, fetchHistorySnapshot, rotateVaultPassword, writeVault, tursoEndpoint, checkOrigin, validateRuntimeConfig, securityHeaders, cookieFlags, secretMatches, issueDeviceChallenge, consumeDeviceChallenge };
