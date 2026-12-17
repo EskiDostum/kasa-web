@@ -4,5 +4,5 @@
   "private": true,
   "description": "Encrypted Kasa web application and Turso API",
   "engines": { "node": ">=20" },
-  "scripts": { "start": "node --env-file-if-exists=.env server.js", "start:local": "node --env-file-if-exists=.env server.js" }
+  "scripts": { "start": "node --env-file-if-exists=.env server.js", "start:local": "node --env-file-if-exists=.env server.js", "test": "node --test" }
 }

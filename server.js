@@ -160,6 +160,7 @@ async function authorized(req) {
 function tursoEndpoint(value) {
   let text = String(value || "").trim();
   if (text.startsWith("libsql://")) text = "https://" + text.slice(9);
+  if (/^https?:\/\/[^/?#]+:[0-9]+(?:[/?#]|$)/i.test(text)) throw new Error("Turso URL biçimi geçersiz.");
   const parsed = new URL(text);
   if (parsed.protocol !== "https:" || parsed.username || parsed.password || !parsed.hostname.endsWith(".turso.io") || parsed.port || (parsed.pathname !== "/" && parsed.pathname !== "") || parsed.search || parsed.hash) throw new Error("Turso URL biçimi geçersiz.");
   return parsed.origin + "/v2/pipeline";
@@ -197,6 +198,9 @@ async function fetchHistorySnapshot(user, revision) {
   const result = await sql(user, "SELECT revision,vault_salt,payload,password_hash FROM kasa_vault_history WHERE user_id=? AND revision=?", [arg("text", user.id), arg("integer", revision)]);
   const row = result.rows?.[0];
   return row ? { revision: Number(cell(row[0])), salt: cell(row[1]), payload: cell(row[2]), passwordHash: cell(row[3]) } : null;
+}
+function canRestoreHistorySnapshot(historic, currentPasswordHash) {
+  return !!historic && (!historic.passwordHash || historic.passwordHash === currentPasswordHash);
 }
 async function getAccountPasswordHash(user) {
   if (!user.url || !user.token) return user.hash;
@@ -562,6 +566,8 @@ const server = http.createServer(async (req, res) => {
       if (!Number.isSafeInteger(revision) || revision < 1) return send(res, 400, { error: "Geçersiz sürüm." });
       const historic = await fetchHistorySnapshot(account, revision);
       if (!historic) return send(res, 404, { error: "Sürüm bulunamadı." });
+      const currentHash = await getAccountPasswordHash(account);
+      if (!canRestoreHistorySnapshot(historic, currentHash)) return send(res, 409, { error: "Bu sürüm eski ana parolayla şifrelenmiş. Önce eski parolayla kasa kurtarmaya gerek duyulur." });
       const current = await fetchVault(account);
       if (!current || current.revision !== body.expectedRevision) return send(res, 409, { error: "Kasa sürümü değişmiş; yenileyip tekrar dene." });
       await saveVaultHistory(account, current, await getAccountPasswordHash(account));
@@ -577,6 +583,8 @@ const server = http.createServer(async (req, res) => {
       const revision = Number(body.revision);
       const historic = await fetchHistorySnapshot(users[auth.username], revision);
       if (!historic) return send(res, 404, { error: "Sürüm bulunamadı." });
+      const currentHash = await getAccountPasswordHash(users[auth.username]);
+      if (!canRestoreHistorySnapshot(historic, currentHash)) return send(res, 409, { error: "Bu sürüm mevcut ana parola ile açılabilir değil." });
       return send(res, 200, { vault: { salt: historic.salt, payload: historic.payload, revision: historic.revision } });
     }
     if (req.method === "PUT" && url.pathname === "/api/vault") {
@@ -617,4 +625,4 @@ if (require.main === module) {
   validateRuntimeConfig();
   server.listen(PORT, HOST, () => console.log(`Kasa Web API listening on ${HOST}:${PORT}`));
 }
-module.exports = { server, verifyPassword, parsePasswordHash, createPasswordHash, getAccountPasswordHash, rotateVaultPassword, writeVault, validateRuntimeConfig };
+module.exports = { server, verifyPassword, parsePasswordHash, createPasswordHash, getAccountPasswordHash, canRestoreHistorySnapshot, fetchHistorySnapshot, rotateVaultPassword, writeVault, tursoEndpoint, checkOrigin, validateRuntimeConfig };
