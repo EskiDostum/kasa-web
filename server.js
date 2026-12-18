@@ -444,6 +444,10 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, { ok: true }, { "Set-Cookie": `${sessionCookieName()}=; ${cookieFlags(0)}` });
     }
     const auth = await authorized(req);
+    if (req.method === "POST" && url.pathname === "/api/session/ping") {
+      if (!auth) return send(res, 401, { error: "Oturum açılmalı." });
+      return send(res, 200, { ok: true });
+    }
     if (req.method === "POST" && url.pathname === "/api/password/change") {
       if (!auth) return send(res, 401, { error: "Oturum açılmalı." });
       const body = await bodyJson(req), account = users[auth.username];
