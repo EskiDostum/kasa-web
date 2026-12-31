@@ -108,14 +108,14 @@ test("frozen golden Version 2 vault (600k PBKDF2) remains permanently decryptabl
   assert.deepEqual(Array.from(data.Entries[0].Tags), ["banka"]);
 });
 
-test("frozen golden Version 3 vault (AES-256-GCM + AAD) decrypts cleanly without upgrade", async () => {
+test("frozen golden Version 3 vault (AES-256-GCM + AAD) remains decryptable and flags 650k upgrade", async () => {
   const { sandbox } = loadCryptoSandbox();
   const info = sandbox.inspectEnvelope(GOLDEN_V3.payload);
   assert.equal(info.version, 3);
   assert.equal(info.cipher, "AES-256-GCM");
   assert.equal(info.kdfIterations, 600000);
   assert.equal(info.hasSecretKey, false);
-  assert.equal(info.needsUpgrade, false);
+  assert.equal(info.needsUpgrade, true);
   const data = await sandbox.decryptEnvelope(GOLDEN_V3.payload, GOLDEN_PASSWORD, GOLDEN_V3.salt);
   assert.equal(data.Entries.length, 1);
   assert.equal(data.Entries[0].Id, "id-v3");
@@ -128,8 +128,9 @@ test("frozen golden Version 3 2SKD vault enforces Secret Key and decrypts with v
   const { sandbox } = loadCryptoSandbox();
   const info = sandbox.inspectEnvelope(GOLDEN_V3_2SKD.payload);
   assert.equal(info.version, 3);
+  assert.equal(info.kdfIterations, 600000);
   assert.equal(info.hasSecretKey, true);
-  assert.equal(info.needsUpgrade, false);
+  assert.equal(info.needsUpgrade, true);
 
   await assert.rejects(
     () => sandbox.decryptEnvelope(GOLDEN_V3_2SKD.payload, GOLDEN_PASSWORD, GOLDEN_V3_2SKD.salt),
@@ -198,6 +199,7 @@ test("Version 1 -> Version 3 migration archives untouched backup and round-trip 
   const infoV3 = sandbox.inspectEnvelope(result.snapshot.payload);
   assert.equal(infoV3.version, 3);
   assert.equal(infoV3.cipher, "AES-256-GCM");
+  assert.equal(infoV3.kdfIterations, 650000);
   assert.equal(infoV3.hasSecretKey, false);
   assert.equal(infoV3.needsUpgrade, false);
   const reDecrypted = await sandbox.decryptEnvelope(result.snapshot.payload, GOLDEN_PASSWORD, result.snapshot.salt);
@@ -218,6 +220,7 @@ test("Version 2 -> Version 3 migration archives untouched backup and round-trip 
   const infoV3 = sandbox.inspectEnvelope(result.snapshot.payload);
   assert.equal(infoV3.version, 3);
   assert.equal(infoV3.cipher, "AES-256-GCM");
+  assert.equal(infoV3.kdfIterations, 650000);
   assert.equal(infoV3.needsUpgrade, false);
   const reDecrypted = await sandbox.decryptEnvelope(result.snapshot.payload, GOLDEN_PASSWORD, result.snapshot.salt);
   assert.equal(JSON.stringify(reDecrypted), JSON.stringify(decryptedV2));
@@ -239,6 +242,25 @@ test("server validateVaultPayload accepts v1/v2/v3/2SKD and rejects malformed or
   assert.throws(() => validateVaultPayload({ salt: GOLDEN_V3.salt, payload: encode({ ...v3Box, KdfIterations: 100000 }), expectedRevision: 0 }));
   assert.throws(() => validateVaultPayload({ salt: GOLDEN_V3.salt, payload: encode({ ...v3Box, KdfIterations: 3000000 }), expectedRevision: 0 }));
   assert.throws(() => validateVaultPayload({ salt: GOLDEN_V3.salt, payload: encode({ ...v3Box, IV: Buffer.alloc(16).toString("base64") }), expectedRevision: 0 }));
+});
+
+test("server checkVaultTransition blocks version, KDF, and Secret Key downgrades", () => {
+  const { checkVaultTransition } = require("../server.js");
+  const v3Box = JSON.parse(Buffer.from(GOLDEN_V3.payload, "base64").toString("utf8"));
+  const encode = obj => Buffer.from(JSON.stringify(obj)).toString("base64");
+  const v3_650k = encode({ ...v3Box, KdfIterations: 650000 });
+  const v3_600k = encode({ ...v3Box, KdfIterations: 600000 });
+
+  assert.doesNotThrow(() => checkVaultTransition(GOLDEN_V1.payload, GOLDEN_V2.payload));
+  assert.doesNotThrow(() => checkVaultTransition(GOLDEN_V2.payload, GOLDEN_V3.payload));
+  assert.doesNotThrow(() => checkVaultTransition(v3_600k, v3_650k));
+  assert.doesNotThrow(() => checkVaultTransition(GOLDEN_V3.payload, GOLDEN_V3_2SKD.payload));
+
+  assert.throws(() => checkVaultTransition(GOLDEN_V3.payload, GOLDEN_V2.payload), err => err.status === 409);
+  assert.throws(() => checkVaultTransition(GOLDEN_V3.payload, GOLDEN_V1.payload), err => err.status === 409);
+  assert.throws(() => checkVaultTransition(v3_650k, v3_600k), err => err.status === 409);
+  assert.throws(() => checkVaultTransition(GOLDEN_V3_2SKD.payload, GOLDEN_V3.payload), err => err.status === 409);
+  assert.doesNotThrow(() => checkVaultTransition(GOLDEN_V3_2SKD.payload, GOLDEN_V3.payload, { allowDisableSecretKey: true }));
 });
 
 test("Emergency Kit HTML escapes account data and contains no inline script", () => {

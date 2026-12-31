@@ -195,3 +195,61 @@ test("lib modules, PWA SVG icons, manifest, and create-user-hash --v2 are proper
   assert.match(hashScript, /--v2/);
   assert.match(hashScript, /createAuthV2Hash/);
 });
+
+test("optional AUTH_PEPPER ($p1) protects new hashes, fails closed without pepper, and keeps unpeppered 600k hashes valid", async () => {
+  const { KDF_ITERATIONS, MIN_LEGACY_KDF_ITERATIONS, createPasswordHash: makeLegacy, createAuthV2Hash: makeV2, verifyAuthCredential: verifyCred, parsePasswordHash: parseHash } = require("../lib/auth-hash");
+  assert.equal(MIN_LEGACY_KDF_ITERATIONS, 600000);
+  assert.equal(KDF_ITERATIONS, 650000);
+
+  const pepper = "test-server-pepper-value-32bytes";
+  const wrongPepper = "wrong-pepper-value-32bytes-0000";
+
+  // Legacy unpeppered 600k hash must stay readable even when AUTH_PEPPER is provided
+  const salt600 = crypto.randomBytes(16);
+  const digest600 = crypto.pbkdf2Sync("old-pass-123", salt600, 600000, 32, "sha256");
+  const unpeppered600 = `pbkdf2-sha256$600000$${salt600.toString("base64")}$${digest600.toString("base64")}`;
+  assert.equal(parseHash(unpeppered600).peppered, false);
+  assert.equal(await verifyCred({ password: "old-pass-123" }, unpeppered600, pepper), true);
+
+  // Peppered legacy hash ($p1) uses 650k iterations and fails closed when pepper is missing or wrong
+  const pLegacy = await makeLegacy("peppered-master-123", pepper);
+  assert.ok(pLegacy.endsWith("$p1"));
+  assert.equal(parseHash(pLegacy).iterations, 650000);
+  assert.equal(parseHash(pLegacy).peppered, true);
+  assert.equal(await verifyCred({ password: "peppered-master-123" }, pLegacy, pepper), true);
+  assert.equal(await verifyCred({ password: "peppered-master-123" }, pLegacy, ""), false);
+  assert.equal(await verifyCred({ password: "peppered-master-123" }, pLegacy, wrongPepper), false);
+
+  // Peppered authv2 hash ($p1)
+  const authSalt = crypto.randomBytes(16).toString("base64");
+  const authKey = crypto.randomBytes(32).toString("base64");
+  const pV2 = await makeV2(authSalt, authKey, 650000, pepper);
+  assert.ok(pV2.endsWith("$p1"));
+  assert.equal(parseHash(pV2).peppered, true);
+  assert.equal(await verifyCred({ authKey }, pV2, pepper), true);
+  assert.equal(await verifyCred({ authKey }, pV2, ""), false);
+  assert.equal(await verifyCred({ authKey }, pV2, wrongPepper), false);
+});
+
+test("SRI helper injects sha384 integrity into styles.css and deferred app.js, and client/docs wire Paket A", () => {
+  const { computeSriHash, injectSriIntoHtml } = require("../server");
+  const stylesHash = computeSriHash(Buffer.from("body{}"));
+  const appHash = computeSriHash(Buffer.from("console.log(1);"));
+  const sampleHtml = '<link rel="stylesheet" href="/styles.css?v=1"><script src="/app.js?v=1" defer></script>';
+  const injected = injectSriIntoHtml(sampleHtml, { styles: stylesHash, app: appHash });
+  assert.match(injected, new RegExp(`href="/styles\\.css\\?v=1" integrity="${stylesHash.replace(/[+]/g, "\\+")}" crossorigin="anonymous"`));
+  assert.match(injected, new RegExp(`src="/app\\.js\\?v=1" integrity="${appHash.replace(/[+]/g, "\\+")}" crossorigin="anonymous" defer`));
+
+  const app = fs.readFileSync("public/app.js", "utf8");
+  assert.match(app, /const ITERATIONS = 650000;/);
+  assert.match(app, /allowDisableSecretKey: true/);
+  assert.match(app, /function detectSecurityDowngrade\(/);
+  assert.match(app, /function recordSecurityState\(/);
+  assert.match(app, /updateRecoveryAlertBanner\(/);
+  assert.match(app, /dismissRecoveryAlert/);
+
+  assert.ok(fs.existsSync("docs/password-manager-security-guide.md"));
+  const agents = fs.readFileSync("AGENTS.md", "utf8");
+  assert.match(agents, /password-manager-security-guide\.md/);
+});
+

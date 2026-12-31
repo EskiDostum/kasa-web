@@ -465,6 +465,50 @@ function validateVaultPayload(data) {
     if (iv.length !== 16 || cipher.length < 16 || cipher.length % 16 !== 0 || mac.length !== 32 || iv.toString("base64") !== box.IV || cipher.toString("base64") !== box.Ciphertext || mac.toString("base64") !== box.MAC) throw new Error();
   } catch { throw Object.assign(new Error("Kasa zarfı eksik veya bozuk."), { status: 400 }); }
 }
+function parseEnvelopeMeta(payload) {
+  try {
+    const box = JSON.parse(Buffer.from(String(payload || ""), "base64").toString("utf8"));
+    if (!box || (box.Version !== 1 && box.Version !== 2 && box.Version !== 3)) return null;
+    const kdfIterations = box.Version === 1 ? 310000 : Number(box.KdfIterations);
+    if (!Number.isInteger(kdfIterations)) return null;
+    return { version: box.Version, kdfIterations, hasSecretKey: box.Version === 3 ? !!box.HasSecretKey : false };
+  } catch { return null; }
+}
+function checkVaultTransition(currentPayload, nextPayload, options = {}) {
+  const current = parseEnvelopeMeta(currentPayload);
+  const next = parseEnvelopeMeta(nextPayload);
+  if (!current || !next) return;
+  if (next.version < current.version) {
+    throw Object.assign(new Error("Güvenlik düşürme (downgrade) engellendi: daha eski kasa sürümü yazılamaz."), { status: 409 });
+  }
+  if (next.kdfIterations < current.kdfIterations) {
+    throw Object.assign(new Error("Güvenlik düşürme (downgrade) engellendi: KDF iterasyon sayısı azaltılamaz."), { status: 409 });
+  }
+  if (current.hasSecretKey && !next.hasSecretKey && options.allowDisableSecretKey !== true) {
+    throw Object.assign(new Error("Secret Key koruması yalnızca açık kapatma işlemiyle kaldırılabilir."), { status: 409 });
+  }
+}
+async function latestAccountRecovery(user) {
+  if (!user?.url || !user.token) return null;
+  try {
+    const result = await sql(user, "SELECT recovered_at FROM kasa_account_recovery WHERE user_id=? ORDER BY recovered_at DESC LIMIT 1", [arg("text", user.id)]);
+    const row = result.rows?.[0];
+    return row ? cell(row[0]) : null;
+  } catch { return null; }
+}
+function computeSriHash(buf) {
+  return "sha384-" + crypto.createHash("sha384").update(buf).digest("base64");
+}
+function injectSriIntoHtml(html, hashes) {
+  let out = String(html);
+  if (hashes?.styles) {
+    out = out.replace(/(<link\s+rel="stylesheet"\s+href="\/styles\.css(?:\?[^"]*)?")(\s*>)/, `$1 integrity="${hashes.styles}" crossorigin="anonymous"$2`);
+  }
+  if (hashes?.app) {
+    out = out.replace(/(<script\s+src="\/app\.js(?:\?[^"]*)?")([^>]*><\/script>)/, `$1 integrity="${hashes.app}" crossorigin="anonymous"$2`);
+  }
+  return out;
+}
 async function writeVault(user, data) {
   validateVaultPayload(data);
   let result;
@@ -473,6 +517,7 @@ async function writeVault(user, data) {
   } else {
     const current = await fetchVault(user);
     if (!current || current.revision !== data.expectedRevision) return { conflict: true, current };
+    checkVaultTransition(current.payload, data.payload, { allowDisableSecretKey: data?.allowDisableSecretKey === true });
     await saveVaultHistory(user, current, await getAccountPasswordHash(user));
     result = await sql(user, "UPDATE kasa_vault SET vault_salt=?,payload=?,revision=revision+1 WHERE user_id=? AND revision=?", [arg("text", data.salt), arg("text", data.payload), arg("text", user.id), arg("integer", data.expectedRevision)]);
   }
@@ -486,6 +531,7 @@ async function rotateVaultPassword(user, data, passwordHash) {
   if (data.expectedRevision < 1) throw Object.assign(new Error("Önce kasa bulutla eşitlenmeli."), { status: 409 });
   const current = await fetchVault(user);
   if (!current || current.revision !== data.expectedRevision) return { conflict: true, current };
+  checkVaultTransition(current.payload, data.payload, { allowDisableSecretKey: false });
   await saveVaultHistory(user, current, await getAccountPasswordHash(user));
   const result = await sql(user, "UPDATE kasa_vault SET vault_salt=?,payload=?,revision=revision+1,password_hash=? WHERE user_id=? AND revision=?", [arg("text", data.salt), arg("text", data.payload), arg("text", passwordHash), arg("text", user.id), arg("integer", data.expectedRevision)]);
   if (Number(result.affected_row_count) !== 1) return { conflict: true, current: await fetchVault(user) };
@@ -508,11 +554,19 @@ function staticFile(res, pathname) {
   const full = path.join(ROOT, "public", file);
   fs.readFile(full, (err, data) => {
     if (err) { res.writeHead(404); return res.end(); }
+    let body = data;
+    if (file === "index.html") {
+      try {
+        const appBuf = fs.readFileSync(path.join(ROOT, "public", "app.js"));
+        const stylesBuf = fs.readFileSync(path.join(ROOT, "public", "styles.css"));
+        body = Buffer.from(injectSriIntoHtml(data.toString("utf8"), { app: computeSriHash(appBuf), styles: computeSriHash(stylesBuf) }), "utf8");
+      } catch {}
+    }
     const type = file.endsWith(".js") ? "text/javascript; charset=utf-8" : file.endsWith(".css") ? "text/css; charset=utf-8" : file.endsWith(".svg") ? "image/svg+xml" : file.endsWith(".webmanifest") ? "application/manifest+json; charset=utf-8" : "text/html; charset=utf-8";
-    const revalidate = ["index.html", "app.js", "sw.js"].includes(file);
+    const revalidate = ["index.html", "app.js", "styles.css", "sw.js"].includes(file);
     const headers = { "Content-Type": type, "Cache-Control": revalidate ? "no-cache" : "public, max-age=3600", ...securityHeaders() };
     res.writeHead(200, headers);
-    res.end(data);
+    res.end(body);
   });
   return true;
 }
@@ -652,7 +706,8 @@ const server = http.createServer(async (req, res) => {
       sessions.set(sid, session);
       try { await sql(user, "INSERT INTO kasa_sessions(sid,user_id,username,device_id,created_at,expires_at,absolute_expires_at) VALUES(?,?,?,?,?,?,?)", [arg("text", sid), arg("text", user.id), arg("text", username), arg("text", body.deviceId), arg("integer", now), arg("integer", session.expires), arg("integer", absoluteExpires)]); } catch {}
       const signature = crypto.createHmac("sha256", SESSION_SECRET).update(sid).digest("base64url");
-      return send(res, 200, { username, userId: user.id, idleMinutes: SESSION_IDLE_MINUTES, maxMinutes: SESSION_MAX_MINUTES, authTag: authHashTag(passwordHash) }, { "Set-Cookie": `${sessionCookieName()}=${encodeURIComponent(sid + "." + signature)}; ${cookieFlags()}` });
+      const lastRecoveryAt = await latestAccountRecovery(user);
+      return send(res, 200, { username, userId: user.id, idleMinutes: SESSION_IDLE_MINUTES, maxMinutes: SESSION_MAX_MINUTES, authTag: authHashTag(passwordHash), lastRecoveryAt }, { "Set-Cookie": `${sessionCookieName()}=${encodeURIComponent(sid + "." + signature)}; ${cookieFlags()}` });
     }
     if (req.method === "POST" && url.pathname === "/api/logout") {
       const auth = await authorized(req, { touch: false });
@@ -956,4 +1011,4 @@ if (require.main === module) {
   validateRuntimeConfig();
   server.listen(PORT, HOST, () => console.log(`Kasa Web API listening on ${HOST}:${PORT}`));
 }
-module.exports = { server, verifyPassword, verifyAuthKeyV2, verifyAuthCredential, parsePasswordHash, createPasswordHash, createAuthV2Hash, fetchHibpRange, parseAuthenticatorData, verifyWebAuthnRegistration, verifyWebAuthnAssertion, issuePasskeyChallenge, consumePasskeyChallenge, getAccountPasswordHash, canRestoreHistorySnapshot, fetchHistorySnapshot, rotateVaultPassword, writeVault, validateVaultPayload, tursoEndpoint, checkOrigin, validateRuntimeConfig, securityHeaders, cookieFlags, secretMatches, issueDeviceChallenge, consumeDeviceChallenge, sessionFingerprint, SESSION_IDLE_MINUTES, SESSION_MAX_MINUTES, SESSION_MS, ABSOLUTE_SESSION_MS };
+module.exports = { server, verifyPassword, verifyAuthKeyV2, verifyAuthCredential, parsePasswordHash, createPasswordHash, createAuthV2Hash, fetchHibpRange, parseAuthenticatorData, verifyWebAuthnRegistration, verifyWebAuthnAssertion, issuePasskeyChallenge, consumePasskeyChallenge, getAccountPasswordHash, canRestoreHistorySnapshot, fetchHistorySnapshot, rotateVaultPassword, writeVault, validateVaultPayload, parseEnvelopeMeta, checkVaultTransition, computeSriHash, injectSriIntoHtml, tursoEndpoint, checkOrigin, validateRuntimeConfig, securityHeaders, cookieFlags, secretMatches, issueDeviceChallenge, consumeDeviceChallenge, sessionFingerprint, SESSION_IDLE_MINUTES, SESSION_MAX_MINUTES, SESSION_MS, ABSOLUTE_SESSION_MS };

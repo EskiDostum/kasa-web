@@ -16,8 +16,11 @@ Before writing code for a new feature or crypto change:
 - **Data schema compatibility**: Make new entry fields optional with safe defaults in `normalizeVault()` so existing encrypted vaults load seamlessly.
 
 ## 2. Crypto-Agility & Zero-Data-Loss Checklist
-Whenever touching encryption, KDF, or envelope logic:
-- **Expand–Contract**: Add the new envelope reader without removing or altering any legacy reader (`Version: 1`, `Version: 2`, etc.). Reject unknown future versions fail-closed.
+Whenever touching encryption, KDF, or envelope logic (see `docs/password-manager-security-guide.md` for full threat-model reference):
+- **Expand–Contract**: Add the new envelope reader without removing or altering any legacy reader (`Version: 1`, `Version: 2`, `Version: 3`). Reject unknown future versions fail-closed.
+- **Anti-downgrade & rollback (`zkae.io`)**: Reject silent `Version`, `KdfIterations`, or `HasSecretKey` downgrades on server writes and alert loudly on unexpected client rollbacks/downgrades.
+- **Unicode normalization caution**: Never apply `NFKD`/`NFC` inside existing `v1`/`v2`/`v3` readers; gate normalization behind a new envelope/auth version only.
+- **Optional `AUTH_PEPPER` & SRI**: Keep unpeppered hashes readable alongside `$p1` peppered hashes, and ensure `/app.js` and `/styles.css` carry valid `sha384-...` Subresource Integrity hashes.
 - **Self-describing headers**: Carry `Version`, `Cipher`, `Kdf`, `KdfIterations`, and `HasSecretKey` inside the envelope and bind metadata via AEAD `AAD` (avoid binding unstable server IDs that break `.kasa` export/import).
 - **Pre-migration backup**: Call `archivePreMigrationCopy()` before re-encrypting legacy ciphertext so the original untouched blob remains recoverable in IndexedDB.
 - **Decrypt-before-overwrite**: Call `verifyPayloadWithCurrentKeys()` before writing to IndexedDB or uploading to Turso (including `persistVault`, `changeMasterPassword`, Secret Key toggle, and migrations).

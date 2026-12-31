@@ -24,7 +24,8 @@ test("health endpoint is available and does not cache", async t => {
   assert.equal(response.headers.get("x-content-type-options"), "nosniff");
 });
 
-test("static shell has CSP and no-cache behavior", async t => {
+test("static shell has CSP, no-cache behavior, and matching dynamic SRI hashes", async t => {
+  const crypto = require("node:crypto");
   const base = await startServer(t);
   const index = await fetch(base + "/");
   assert.equal(index.status, 200);
@@ -34,6 +35,15 @@ test("static shell has CSP and no-cache behavior", async t => {
   assert.equal(index.headers.get("cache-control"), "no-cache");
   const html = await index.text();
   assert.match(html, /<script src="\/app\.js/);
+
+  const appRes = await fetch(base + "/app.js");
+  const stylesRes = await fetch(base + "/styles.css");
+  assert.equal(appRes.headers.get("cache-control"), "no-cache");
+  assert.equal(stylesRes.headers.get("cache-control"), "no-cache");
+  const expectedAppSri = "sha384-" + crypto.createHash("sha384").update(Buffer.from(await appRes.arrayBuffer())).digest("base64");
+  const expectedStylesSri = "sha384-" + crypto.createHash("sha384").update(Buffer.from(await stylesRes.arrayBuffer())).digest("base64");
+  assert.ok(html.includes(`integrity="${expectedAppSri}" crossorigin="anonymous" defer`), "app.js SRI must match live bytes");
+  assert.ok(html.includes(`integrity="${expectedStylesSri}" crossorigin="anonymous"`), "styles.css SRI must match live bytes");
 });
 
 test("mutating API rejects missing and foreign Origin", async t => {
