@@ -8,7 +8,7 @@ const IDLE_LOCK_MS = DEFAULT_IDLE_MINUTES * 60 * 1000;
 const SESSION_KEEP_ALIVE_MS = 30 * 1000;
 const DB_NAME = "kasa-web-local-v2";
 let db, user, vault = { Entries: [], Groups: ["Kişisel", "Alışveriş", "Aile", "Sosyal medya"] };
-let keyParts = null, snapshot = null, currentId = null, currentView = "all", currentGroup = "", currentCategory = "", currentSort = "favorites", generatorMode = "random", clipboardTimer, clipboardNonce = 0, totpTimer = null, largeTypeSecret = "", toastTimer, idleTimer, keepAliveTimer, pairingTimer, pairingRequest = null, syncing = false, masterPassword = "", activeSecretKey = "", pendingSecretKey = "", emergencyKitDownloaded = false, secretKeyPromptResolver = null, repromptResolver = null, pwnedResults = new Map(), pwnedStatus = "", pwnedChecking = false, idleMinutes = DEFAULT_IDLE_MINUTES, serverIdleMinutes = DEFAULT_IDLE_MINUTES, lastActivityAt = 0;
+let keyParts = null, snapshot = null, currentId = null, currentView = "all", currentGroup = "", currentCategory = "", currentSort = "favorites", generatorMode = "random", clipboardTimer, clipboardNonce = 0, totpTimer = null, largeTypeSecret = "", toastTimer, idleTimer, keepAliveTimer, pairingTimer, pairingRequest = null, syncing = false, masterPassword = "", activeSecretKey = "", pendingSecretKey = "", emergencyKitDownloaded = false, secretKeyPromptResolver = null, repromptResolver = null, confirmResolver = null, promptResolver = null, lastPasskeyCount = null, pwnedResults = new Map(), pwnedStatus = "", pwnedChecking = false, idleMinutes = DEFAULT_IDLE_MINUTES, serverIdleMinutes = DEFAULT_IDLE_MINUTES, lastActivityAt = 0;
 
 function b64(bytes) { let s = ""; for (const b of new Uint8Array(bytes)) s += String.fromCharCode(b); return btoa(s); }
 function un64(text, label = "Veri") { if (typeof text !== "string" || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(text)) throw new Error(`${label} Base64 biçiminde geçersiz.`); try { return Uint8Array.from(atob(text), c => c.charCodeAt(0)); } catch { throw new Error(`${label} Base64 biçiminde çözülemedi.`); } }
@@ -386,7 +386,7 @@ async function enableSecretKeyProtection() {
 }
 async function disableSecretKeyProtection() {
   if (!user || !snapshot || !masterPassword) return;
-  if (!confirm("Secret Key (2SKD) korumasını kapatıp kasayı yalnızca ana parola ile şifrelemek istiyor musun?")) return;
+  if (!await askConfirm("Secret Key (2SKD) korumasını kapatıp kasayı yalnızca ana parola ile şifrelemek istiyor musun?", { title: "Secret Key kapatılsın mı?", okText: "Kapat" })) return;
   if (!navigator.onLine) { $("secretKeyMessage").textContent = "Secret Key kapatmak için internet bağlantısı gerekir."; return; }
   if (syncing) { $("secretKeyMessage").textContent = "Kasa eşitleniyor; birkaç saniye sonra tekrar dene."; return; }
   if (snapshot.pending) { $("secretKeyMessage").textContent = "Önce kasanın Turso ile eşitlenmesini bekle."; return; }
@@ -481,7 +481,7 @@ function parseHibpSuffixes(suffixText) {
 async function checkPwnedPasswords() {
   if (pwnedChecking) return;
   if (!navigator.onLine) { toast("HIBP kontrolü için internet bağlantısı gerekir."); return; }
-  if (!confirm("İsteğe bağlı sızıntı kontrolü: her benzersiz parolanın SHA-1 özetinin YALNIZCA ilk 5 karakteri sunucu vekili üzerinden Have I Been Pwned API’sine (Add-Padding: true) gönderilecek. Tam parola ve tam hash cihazdan çıkmaz. Devam edilsin mi?")) return;
+  if (!await askConfirm("İsteğe bağlı sızıntı kontrolü: her benzersiz parolanın SHA-1 özetinin YALNIZCA ilk 5 karakteri sunucu vekili üzerinden Have I Been Pwned API’sine (Add-Padding: true) gönderilecek. Tam parola ve tam hash cihazdan çıkmaz. Devam edilsin mi?", { title: "HIBP Sızıntı Kontrolü", okText: "Kontrol et" })) return;
   pwnedChecking = true;
   pwnedStatus = "Kontrol ediliyor…";
   if (currentView === "watchtower") renderWatchtower();
@@ -529,7 +529,9 @@ async function renderPasskeyList() {
   list.replaceChildren();
   try {
     const result = await api("/api/passkeys");
-    for (const pk of result.passkeys || []) {
+    const items = result.passkeys || [];
+    lastPasskeyCount = items.length;
+    for (const pk of items) {
       const row = document.createElement("div");
       row.className = "device-row";
       const name = document.createElement("strong");
@@ -544,7 +546,7 @@ async function renderPasskeyList() {
       row.append(name, date, del);
       list.append(row);
     }
-    if (!(result.passkeys || []).length) list.textContent = "Kayıtlı passkey yok (isteğe bağlı donanım/biyometrik 2FA).";
+    if (!items.length) list.textContent = "Kayıtlı passkey yok (isteğe bağlı donanım/biyometrik 2FA).";
   } catch {
     list.textContent = "Passkey listesi alınamadı.";
   }
@@ -596,7 +598,7 @@ async function deletePasskey(id, name) {
   const msg = $("passkeyMessage");
   const password = $("deviceAdminPassword").value;
   if (!password) { msg.textContent = "Passkey kaldırmak için yukarıdaki ana parola alanını doldur."; return; }
-  if (!confirm(`“${name}” passkey kaydı silinsin mi?`)) return;
+  if (!await askConfirm(`“${name}” passkey kaydı silinsin mi?`, { title: "Passkey kaldır", okText: "Sil", danger: true })) return;
   try {
     const authFields = await prepareAuthFields(user.username, password);
     await api("/api/passkeys/delete", { method: "POST", body: JSON.stringify({ id, ...authFields }) });
@@ -610,16 +612,27 @@ async function deletePasskey(id, name) {
 async function requestPasskeyAssertion(username) {
   const opts = await api("/api/passkeys/login/options", { method: "POST", body: JSON.stringify({ username }) });
   if (!opts.required) return null;
-  if (!window.PublicKeyCredential || !navigator.credentials?.get) throw new Error("Bu hesap Passkey gerektiriyor ancak tarayıcı WebAuthn desteklemiyor.");
-  const assertion = await navigator.credentials.get({
-    publicKey: {
-      challenge: un64url(opts.challenge),
-      rpId: opts.rpId,
-      allowCredentials: (opts.allowCredentials || []).map(c => ({ id: un64url(c.id), type: "public-key", transports: c.transports })),
-      userVerification: "preferred",
-      timeout: 60000
-    }
-  });
+  if (!window.PublicKeyCredential || !navigator.credentials?.get) {
+    const err = new Error("Bu hesap Passkey gerektiriyor ancak tarayıcı WebAuthn desteklemiyor.");
+    err.code = "PASSKEY_REQUIRED";
+    throw err;
+  }
+  let assertion;
+  try {
+    assertion = await navigator.credentials.get({
+      publicKey: {
+        challenge: un64url(opts.challenge),
+        rpId: opts.rpId,
+        allowCredentials: (opts.allowCredentials || []).map(c => ({ id: un64url(c.id), type: "public-key", transports: c.transports })),
+        userVerification: "preferred",
+        timeout: 60000
+      }
+    });
+  } catch (error) {
+    const err = new Error(error?.name === "NotAllowedError" ? "Passkey doğrulaması iptal edildi veya zaman aşımına uğradı." : (error?.message || "Passkey doğrulaması başarısız."));
+    err.code = "PASSKEY_FAILED";
+    throw err;
+  }
   return {
     challengeId: opts.challengeId,
     credentialId: assertion.id,
@@ -627,6 +640,60 @@ async function requestPasskeyAssertion(username) {
     authenticatorData: b64url(assertion.response.authenticatorData),
     signature: b64url(assertion.response.signature)
   };
+}
+function finishConfirm(result) {
+  const resolver = confirmResolver;
+  confirmResolver = null;
+  const dlg = $("confirmDialog");
+  if (dlg?.open) dlg.close();
+  if (resolver) resolver(!!result);
+}
+function askConfirm(text, options = {}) {
+  if (confirmResolver) finishConfirm(false);
+  return new Promise(resolve => {
+    confirmResolver = resolve;
+    $("confirmTitle").textContent = options.title || "Onay";
+    $("confirmText").textContent = text;
+    const ok = $("acceptConfirm");
+    ok.textContent = options.okText || "Onayla";
+    ok.className = options.danger ? "danger" : "primary";
+    $("confirmDialog").showModal();
+    ok.focus();
+  });
+}
+function finishPrompt(value) {
+  const resolver = promptResolver;
+  promptResolver = null;
+  const dlg = $("promptDialog");
+  if (dlg?.open) dlg.close();
+  if ($("promptInput")) $("promptInput").value = "";
+  if (resolver) resolver(value);
+}
+function askPrompt(title, label, defaultValue = "") {
+  if (promptResolver) finishPrompt(null);
+  return new Promise(resolve => {
+    promptResolver = resolve;
+    $("promptTitle").textContent = title;
+    $("promptLabel").textContent = label;
+    $("promptInput").value = defaultValue;
+    $("promptDialog").showModal();
+    $("promptInput").focus();
+  });
+}
+function lastExportKey(username) { return "kasa-last-export:" + username; }
+function getLastExportDate(username) {
+  try {
+    const raw = localStorage.getItem(lastExportKey(username));
+    return raw ? new Date(raw) : null;
+  } catch { return null; }
+}
+function staleTrashEntries() {
+  const cutoff = Date.now() - 30 * 24 * 60 * 60 * 1000;
+  return (vault.Entries || []).filter(e => {
+    if (!e.DeletedAt) return false;
+    const t = Date.parse(e.DeletedAt);
+    return Number.isFinite(t) && t < cutoff;
+  });
 }
 async function upgradeToAuthV2() {
   const currentPassword = $("currentMasterPassword").value;
@@ -640,10 +707,14 @@ async function upgradeToAuthV2() {
     const authFields = await prepareAuthFields(user.username, currentPassword, true);
     const newAuthSalt = b64(randomBytes(16));
     const newAuthKey = await deriveAuthKeyV2(currentPassword, newAuthSalt, ITERATIONS);
-    await api("/api/password/upgrade-auth", {
+    const res = await api("/api/password/upgrade-auth", {
       method: "POST",
       body: JSON.stringify({ ...authFields, newAuthSalt, newAuthKey, clientIterations: ITERATIONS })
     });
+    if (res.authTag) {
+      const cached = await getLocal("user:" + user.username);
+      if (cached) await putLocal("user:" + user.username, { ...cached, authTag: res.authTag });
+    }
     $("currentMasterPassword").value = "";
     msg.textContent = "Auth v2 etkin: sonraki girişlerde ana parolan ağ üzerinden hiç gönderilmeyecek.";
     toast("Auth v2 etkinleştirildi.");
@@ -747,6 +818,7 @@ async function exportEncryptedVault() {
   const url = URL.createObjectURL(blob), link = document.createElement("a");
   link.href = url; link.download = `kasa-${user.username}-${new Date().toISOString().slice(0, 10)}.kasa`;
   document.body.append(link); link.click(); link.remove(); URL.revokeObjectURL(url);
+  try { localStorage.setItem(lastExportKey(user.username), new Date().toISOString()); } catch {}
   toast("Şifreli kasa yedeği indirildi.");
 }
 async function importEncryptedVault(file) {
@@ -756,7 +828,7 @@ async function importEncryptedVault(file) {
     const data = JSON.parse(await file.text());
     if (data.format !== "kasa-encrypted-export-v1" || typeof data.salt !== "string" || typeof data.payload !== "string") throw new Error("Bu dosya desteklenen şifreli kasa yedeği değil.");
     const opened = await decryptVaultWithSecretKeyPrompt(user.username, data.payload, masterPassword, data.salt, { keepActiveState: true, skipRemember: true });
-    if (!confirm("Bu şifreli yedeği bu cihazın aktif yerel kopyası yap? Turso ile çakışma varsa seçim ekranı açılır.")) {
+    if (!await askConfirm("Bu şifreli yedeği bu cihazın aktif yerel kopyası yap? Turso ile çakışma varsa seçim ekranı açılır.", { title: "Şifreli yedek içe aktar", okText: "İçe aktar" })) {
       keyParts = oldKeyParts;
       activeSecretKey = oldSecretKey;
       return;
@@ -795,7 +867,7 @@ async function openVaultHistory() {
   } catch (error) { toast(error.message); }
 }
 async function restoreVaultHistory(revision) {
-  if (!confirm("Bu sürüm, mevcut kasa sürümünden daha eski olabilir. Mevcut kasa önce sürüm geçmişine saklanır. Bu sürümü geri almak istiyor musun?")) return;
+  if (!await askConfirm("Bu sürüm, mevcut kasa sürümünden daha eski olabilir. Mevcut kasa önce sürüm geçmişine saklanır. Bu sürümü geri almak istiyor musun?", { title: "Kasa sürümünü geri al", okText: "Geri al" })) return;
   const oldKeyParts = keyParts, oldSecretKey = activeSecretKey;
   try {
     const result = await api("/api/vault/history/snapshot", { method: "POST", body: JSON.stringify({ revision }) });
@@ -829,11 +901,11 @@ async function recoverAccount(event) {
   } catch (error) { $("recoveryMessage").textContent = error.message; }
 }
 async function approvePairingCode() { const code = $("devicePairCode").value.trim(), password = $("deviceAdminPassword").value; if (!password) { $("deviceAdminMessage").textContent = "Onaylamak için ana parolanı gir."; return; } try { const authFields = await prepareAuthFields(user.username, password); const result = await api("/api/device/approve", { method: "POST", body: JSON.stringify({ code, ...authFields }) }); $("deviceAdminMessage").textContent = result.deviceName + " onaylandı."; $("devicePairCode").value = ""; $("deviceAdminPassword").value = ""; await renderDeviceList(); } catch (error) { $("deviceAdminMessage").textContent = error.message; } }
-async function revokeApprovedDevice(deviceId, deviceName) { if (!confirm(`${deviceName} cihazının erişimi kaldırılsın mı?`)) return; const password = $("deviceAdminPassword").value; if (!password) { $("deviceAdminMessage").textContent = "İzin kaldırmak için ana parolanı gir."; return; } try { const authFields = await prepareAuthFields(user.username, password); await api("/api/device/revoke", { method: "POST", body: JSON.stringify({ deviceId, ...authFields }) }); $("deviceAdminPassword").value = ""; $("deviceAdminMessage").textContent = "Cihaz izni kaldırıldı."; await renderDeviceList(); } catch (error) { $("deviceAdminMessage").textContent = error.message; } }
-function closeApp() { clearTimeout(idleTimer); clearInterval(keepAliveTimer); keepAliveTimer = null; lastActivityAt = 0; clearTimeout(pairingTimer); pairingRequest = null; clearTimeout(clipboardTimer); clipboardNonce += 1; if (totpTimer) { clearInterval(totpTimer); totpTimer = null; } if (secretKeyPromptResolver) finishSecretKeyPrompt(null); if (repromptResolver) finishReprompt(false); pwnedResults = new Map(); pwnedStatus = ""; pwnedChecking = false; largeTypeSecret = ""; activeSecretKey = ""; pendingSecretKey = ""; emergencyKitDownloaded = false; $("largeTypeValue").replaceChildren(); $("secretKeyValue").textContent = ""; $("promptSecretKeyInput").value = ""; $("repromptPassword").value = ""; $("repromptMessage").textContent = ""; $("passkeyName").value = ""; $("passkeyMessage").textContent = ""; $("passkeyList").replaceChildren(); $("secretKeyMessage").textContent = ""; $("secretKeyPromptMessage").textContent = ""; $("pairingCode").textContent = ""; $("pairingCodeBox").classList.add("hidden"); $("deviceAdminPassword").value = ""; $("deviceSetupCode").value = ""; if (window.kasaSyncTimer) clearInterval(window.kasaSyncTimer); for (const id of ["editorDialog", "generatorDialog", "largeTypeDialog", "entryHistoryDialog", "sessionsDialog", "conflictDialog", "devicesDialog", "passwordChangeDialog", "recoveryDialog", "historyDialog", "secretKeyDialog", "secretKeyPromptDialog", "repromptDialog"]) if ($(id).open) $(id).close(); $("passwordChangeForm").reset(); $("recoveryForm").reset(); $("entryForm").reset(); $("password").type = "password"; $("toggleEditorPassword").textContent = "Göster"; $("editorStrength").classList.add("hidden"); $("generatedPassword").value = ""; $("searchInput").value = ""; $("clearSearch").classList.add("hidden"); $("emptyTrash").classList.add("hidden"); $("watchtowerBadge").classList.add("hidden"); $("sortSelect").value = "favorites"; $("accountName").textContent = ""; $("syncStatus").textContent = "Kilitli"; $("entries").replaceChildren(); $("groupList").replaceChildren(); $("categoryList").replaceChildren(); $("sessionList").replaceChildren(); $("auditList").replaceChildren(); $("entryHistoryList").replaceChildren(); const details = $("details"), empty = document.createElement("div"); empty.className = "empty-details"; empty.textContent = "Bir kayıt seç veya yeni kayıt oluştur."; details.replaceChildren(empty); user = null; keyParts = null; snapshot = null; currentId = null; currentView = "all"; currentGroup = ""; currentCategory = ""; currentSort = "favorites"; masterPassword = ""; vault = { Entries: [], Groups: ["Kişisel"] }; $("appView").classList.add("hidden"); $("loginView").classList.remove("hidden"); $("loginPassword").value = ""; $("loginPassword").focus(); }
+async function revokeApprovedDevice(deviceId, deviceName) { if (!await askConfirm(`${deviceName} cihazının erişimi kaldırılsın mı?`, { title: "Cihaz iznini kaldır", okText: "Kaldır", danger: true })) return; const password = $("deviceAdminPassword").value; if (!password) { $("deviceAdminMessage").textContent = "İzin kaldırmak için ana parolanı gir."; return; } try { const authFields = await prepareAuthFields(user.username, password); await api("/api/device/revoke", { method: "POST", body: JSON.stringify({ deviceId, ...authFields }) }); $("deviceAdminPassword").value = ""; $("deviceAdminMessage").textContent = "Cihaz izni kaldırıldı."; await renderDeviceList(); } catch (error) { $("deviceAdminMessage").textContent = error.message; } }
+function closeApp() { clearTimeout(idleTimer); clearInterval(keepAliveTimer); keepAliveTimer = null; lastActivityAt = 0; clearTimeout(pairingTimer); pairingRequest = null; clearTimeout(clipboardTimer); clipboardNonce += 1; if (totpTimer) { clearInterval(totpTimer); totpTimer = null; } if (secretKeyPromptResolver) finishSecretKeyPrompt(null); if (repromptResolver) finishReprompt(false); if (confirmResolver) finishConfirm(false); if (promptResolver) finishPrompt(null); lastPasskeyCount = null; pwnedResults = new Map(); pwnedStatus = ""; pwnedChecking = false; largeTypeSecret = ""; activeSecretKey = ""; pendingSecretKey = ""; emergencyKitDownloaded = false; $("largeTypeValue").replaceChildren(); $("secretKeyValue").textContent = ""; $("promptSecretKeyInput").value = ""; $("repromptPassword").value = ""; $("repromptMessage").textContent = ""; $("passkeyName").value = ""; $("passkeyMessage").textContent = ""; $("passkeyList").replaceChildren(); $("secretKeyMessage").textContent = ""; $("secretKeyPromptMessage").textContent = ""; $("pairingCode").textContent = ""; $("pairingCodeBox").classList.add("hidden"); $("deviceAdminPassword").value = ""; $("deviceSetupCode").value = ""; if (window.kasaSyncTimer) clearInterval(window.kasaSyncTimer); for (const id of ["editorDialog", "generatorDialog", "largeTypeDialog", "entryHistoryDialog", "sessionsDialog", "conflictDialog", "devicesDialog", "passwordChangeDialog", "recoveryDialog", "historyDialog", "secretKeyDialog", "secretKeyPromptDialog", "repromptDialog", "confirmDialog", "promptDialog"]) if ($(id).open) $(id).close(); $("passwordChangeForm").reset(); $("recoveryForm").reset(); $("entryForm").reset(); $("password").type = "password"; $("toggleEditorPassword").textContent = "Göster"; $("editorStrength").classList.add("hidden"); $("generatedPassword").value = ""; $("searchInput").value = ""; $("clearSearch").classList.add("hidden"); $("emptyTrash").classList.add("hidden"); $("watchtowerBadge").classList.add("hidden"); $("sortSelect").value = "favorites"; $("accountName").textContent = ""; $("syncStatus").textContent = "Kilitli"; $("entries").replaceChildren(); $("groupList").replaceChildren(); $("categoryList").replaceChildren(); $("sessionList").replaceChildren(); $("auditList").replaceChildren(); $("entryHistoryList").replaceChildren(); const details = $("details"), empty = document.createElement("div"); empty.className = "empty-details"; empty.textContent = "Bir kayıt seç veya yeni kayıt oluştur."; details.replaceChildren(empty); user = null; keyParts = null; snapshot = null; currentId = null; currentView = "all"; currentGroup = ""; currentCategory = ""; currentSort = "favorites"; masterPassword = ""; vault = { Entries: [], Groups: ["Kişisel"] }; $("appView").classList.add("hidden"); $("loginView").classList.remove("hidden"); $("loginPassword").value = ""; $("loginPassword").focus(); }
 async function localOfflineLogin(username, password) { const cachedUser = await getLocal("user:" + username); if (!cachedUser) throw new Error("Bu cihazda çevrimdışı kasa bulunmuyor. İlk bağlantı için internet gerekir."); const offlineIterations = Number.isInteger(cachedUser.authIterations) && cachedUser.authIterations >= MIN_V2_ITERATIONS ? cachedUser.authIterations : ITERATIONS; const verifier = await derive(password, un64(cachedUser.authSalt, "Yerel parola doğrulama tuzu"), offlineIterations, 256); if (b64(verifier) !== cachedUser.authVerifier) throw new Error("Kullanıcı adı veya parola hatalı."); user = { username, id: cachedUser.userId }; masterPassword = password; const saved = await getLocal(vaultKey(user.id)); if (!saved) throw new Error("Bu cihazda açılabilecek kasa bulunmuyor."); snapshot = saved; const opened = await decryptVaultWithSecretKeyPrompt(username, saved.payload, password, saved.salt); vault = opened.vault; const upgraded = await upgradeLegacySnapshotIfNeeded(user.id, saved, password, opened.secretKey); if (upgraded.upgraded) { snapshot = upgraded.snapshot; await putLocal(vaultKey(user.id), snapshot); } showApp(); status(snapshot.pending ? "Çevrimdışı · eşitleme bekliyor" : "Çevrimdışı · yerel kasa", "pending"); startSyncLoop(); }
-async function cacheOfflineVerifier(password) { const profileSalt = randomBytes(16); const authVerifier = await derive(password, profileSalt, ITERATIONS, 256); await putLocal("user:" + user.username, { userId: user.id, authSalt: b64(profileSalt), authVerifier: b64(authVerifier), authIterations: ITERATIONS }); }
-async function onlineLogin(username, password) { const device = await getLocal(deviceKeyName(username)); if (!device?.privateKey) { const e = new Error("Bu tarayıcı henüz cihaz olarak onaylanmadı."); e.code = "DEVICE_UNAPPROVED"; throw e; } const proof = await signedDeviceChallenge(username, device, "login"); const authFields = await prepareAuthFields(username, password); const passkey = await requestPasskeyAssertion(username); const result = await api("/api/login", { method: "POST", body: JSON.stringify({ username, ...authFields, ...(passkey ? { passkey } : {}), deviceId: device.deviceId, challengeId: proof.challengeId, signature: proof.signature }) }); if (Number.isInteger(result.idleMinutes) && result.idleMinutes >= 1) serverIdleMinutes = result.idleMinutes; user = { username: result.username, id: result.userId }; masterPassword = password; await cacheOfflineVerifier(password); const local = await getLocal(vaultKey(user.id)); let remote;
+async function cacheOfflineVerifier(password, authTag = "") { const profileSalt = randomBytes(16); const authVerifier = await derive(password, profileSalt, ITERATIONS, 256); await putLocal("user:" + user.username, { userId: user.id, authSalt: b64(profileSalt), authVerifier: b64(authVerifier), authIterations: ITERATIONS, authTag: authTag || "" }); }
+async function onlineLogin(username, password) { const device = await getLocal(deviceKeyName(username)); if (!device?.privateKey) { const e = new Error("Bu tarayıcı henüz cihaz olarak onaylanmadı."); e.code = "DEVICE_UNAPPROVED"; throw e; } const proof = await signedDeviceChallenge(username, device, "login"); const authFields = await prepareAuthFields(username, password); const passkey = await requestPasskeyAssertion(username); const result = await api("/api/login", { method: "POST", body: JSON.stringify({ username, ...authFields, ...(passkey ? { passkey } : {}), deviceId: device.deviceId, challengeId: proof.challengeId, signature: proof.signature }) }); if (Number.isInteger(result.idleMinutes) && result.idleMinutes >= 1) serverIdleMinutes = result.idleMinutes; user = { username: result.username, id: result.userId }; masterPassword = password; const cached = await getLocal("user:" + user.username); const needsVerifierRefresh = !cached || cached.userId !== user.id || cached.authIterations !== ITERATIONS || !cached.authTag || (result.authTag && cached.authTag !== result.authTag); if (needsVerifierRefresh) await cacheOfflineVerifier(password, result.authTag || ""); const local = await getLocal(vaultKey(user.id)); let remote;
   try { remote = (await api("/api/vault")).vault; } catch (err) { if (local) { snapshot = local; const opened = await decryptVaultWithSecretKeyPrompt(username, local.payload, password, local.salt); vault = opened.vault; showApp(); status("Turso erişilemiyor · yerel veri korundu", "pending"); startSyncLoop(); return; } throw err; }
   if (remote && local && local.pending) {
     snapshot = local; const opened = await decryptVaultWithSecretKeyPrompt(username, local.payload, password, local.salt); vault = opened.vault; const upgraded = await upgradeLegacySnapshotIfNeeded(user.id, local, password, opened.secretKey); if (upgraded.upgraded) { snapshot = upgraded.snapshot; await putLocal(vaultKey(user.id), snapshot); } showApp();
@@ -845,10 +917,10 @@ async function onlineLogin(username, password) { const device = await getLocal(d
   else { if (local) await putLocal("unimported-vault:" + user.id + ":" + crypto.randomUUID(), local); activeSecretKey = ""; vault = { Entries: [], Groups: ["Kişisel", "Alışveriş", "Aile", "Sosyal medya"] }; const salt = b64(randomBytes(16)); await deriveV3VaultKey(password, salt, ITERATIONS, ""); const payload = await encryptVault(password, salt); await verifyPayloadWithCurrentKeys(payload, vault, salt); snapshot = { salt, payload, revision: 0, pending: true }; await putLocal(vaultKey(user.id), snapshot); showApp(); if (local) toast("Önceki yerel kasa aktarılmadı; şifreli kopyası bu tarayıcıda saklandı."); await syncNow(); }
   startSyncLoop();
 }
-async function applyPasswordChangeLocally(password, salt, payload, revision) {
+async function applyPasswordChangeLocally(password, salt, payload, revision, authTag = "") {
   masterPassword = password;
   snapshot = { salt, payload, revision, pending: false };
-  try { await putLocal(vaultKey(user.id), snapshot); await cacheOfflineVerifier(password); return null; }
+  try { await putLocal(vaultKey(user.id), snapshot); await cacheOfflineVerifier(password, authTag); return null; }
   catch (error) {
     try { await deleteLocal("user:" + user.username); }
     catch (cleanupError) { return new Error(error.message + " Yerel çevrimdışı doğrulama kaydı da temizlenemedi: " + cleanupError.message); }
@@ -881,7 +953,7 @@ async function changeMasterPassword(event) {
     const newAuthKey = await deriveAuthKeyV2(newPassword, newAuthSalt, ITERATIONS);
     const result = await api("/api/password/change", { method: "POST", body: JSON.stringify({ ...currentAuth, newAuthSalt, newAuthKey, clientIterations: ITERATIONS, salt: newSalt, payload: newPayload, expectedRevision: oldSnapshot.revision }) });
     committed = true;
-    localError = await applyPasswordChangeLocally(newPassword, newSalt, newPayload, result.revision);
+    localError = await applyPasswordChangeLocally(newPassword, newSalt, newPayload, result.revision, result.authTag || "");
   } catch (error) {
     if (!committed && newPayload && !(error.status >= 400 && error.status < 500) && error.status !== 503) {
       try {
@@ -910,7 +982,7 @@ async function changeMasterPassword(event) {
     toast(localError ? "Parola değişti; çevrimdışı kopya güncellenemedi. Yeniden çevrimiçi giriş yap." : "Ana parola başarıyla değiştirildi.");
   }
 }
-async function doLogin(event) { event.preventDefault(); const name = $("loginUser").value, password = $("loginPassword").value; if (!password) return; const device = await getLocal(deviceKeyName(name)); if (!device?.privateKey) { message("Bu tarayıcı onaylı değil. Yeni cihazı eşleştir veya ilk cihaz kurulumunu yap."); return; } $("loginForm").querySelector("button[type=submit]").disabled = true; message("Cihaz doğrulanıyor…", false); try { await onlineLogin(name, password); $("loginPassword").value = ""; } catch (e) { if (e.status === 401 || e.status === 429 || e.code === "DEVICE_UNAPPROVED") { message(e.message); } else { try { await localOfflineLogin(name, password); $("loginPassword").value = ""; } catch (offlineError) { message(navigator.onLine ? e.message : offlineError.message); } } } finally { $("loginForm").querySelector("button[type=submit]").disabled = false; } }
+async function doLogin(event) { event.preventDefault(); const name = $("loginUser").value, password = $("loginPassword").value; if (!password) return; const device = await getLocal(deviceKeyName(name)); if (!device?.privateKey) { message("Bu tarayıcı onaylı değil. Yeni cihazı eşleştir veya ilk cihaz kurulumunu yap."); return; } $("loginForm").querySelector("button[type=submit]").disabled = true; message("Cihaz doğrulanıyor…", false); try { await onlineLogin(name, password); $("loginPassword").value = ""; } catch (e) { if (e.status === 401 || e.status === 429 || e.code === "DEVICE_UNAPPROVED" || e.code === "PASSKEY_REQUIRED" || e.code === "PASSKEY_FAILED") { message(e.message); } else { try { await localOfflineLogin(name, password); $("loginPassword").value = ""; } catch (offlineError) { message(navigator.onLine ? e.message : offlineError.message); } } } finally { $("loginForm").querySelector("button[type=submit]").disabled = false; } }
 async function persistVault() { if (!masterPassword) throw new Error("Oturum anahtarı yok; yeniden giriş yap."); const payload = await encryptVault(masterPassword, snapshot.salt); await verifyPayloadWithCurrentKeys(payload, vault, snapshot.salt); snapshot = { salt: snapshot.salt, payload, revision: snapshot.revision, pending: true }; await putLocal(vaultKey(user.id), snapshot); status("Yerel kayıt kaydedildi · eşitleme bekliyor", "pending"); renderEntries(); if (navigator.onLine) await syncNow(); }
 async function syncNow() { if (!user || !snapshot || syncing || !navigator.onLine || checkIdleLock()) return; syncing = true; try { const result = await api("/api/vault"); if (result.userId !== user.id) { logout(); message("Sunucu oturumu bu hesapla uyuşmuyor. Yeniden giriş yap."); return; } const remote = result.vault;
     if (!remote) { const write = await api("/api/vault", { method: "PUT", body: JSON.stringify({ salt: snapshot.salt, payload: snapshot.payload, expectedRevision: 0 }) }); snapshot = { ...snapshot, revision: write.current.revision, pending: false }; await putLocal(vaultKey(user.id), snapshot); status("Turso doğrulandı · revizyon " + snapshot.revision); return; }
@@ -1598,6 +1670,59 @@ function renderWatchtower() {
   hibpBox.append(hibpHead, hibpNote);
   pane.append(hibpBox);
 
+  const reminders = [];
+  const lastExp = user ? getLastExportDate(user.username) : null;
+  if (!lastExp || (Date.now() - lastExp.getTime()) > 30 * 24 * 60 * 60 * 1000) {
+    reminders.push({
+      label: lastExp ? `Son şifreli yedek ${Math.floor((Date.now() - lastExp.getTime()) / 86400000)} gün önce alındı` : "Henüz .kasa şifreli yedek alınmadı",
+      btnText: "Şifreli yedek al",
+      action: exportEncryptedVault
+    });
+  }
+  if (lastPasskeyCount === 0) {
+    reminders.push({
+      label: "Donanım anahtarı / Passkey 2FA tanımlanmadı",
+      btnText: "Passkey ekle",
+      action: openDeviceManager
+    });
+  }
+  const stale = staleTrashEntries();
+  if (stale.length) {
+    reminders.push({
+      label: `Son silinenlerde 30 günden eski ${stale.length} kayıt var`,
+      btnText: "Eskileri temizle",
+      action: async () => {
+        const flagged = stale.find(e => e.RequireReprompt);
+        if (flagged && !(await ensureReprompt(flagged, "30 günden eski çöp kutusu kayıtlarını silme"))) return;
+        if (!await askConfirm(`30 günden eski ${stale.length} kayıt kalıcı olarak silinecek. Devam edilsin mi?`, { title: "Eski çöp kayıtlarını temizle", okText: "Temizle", danger: true })) return;
+        const drop = new Set(stale.map(e => e.Id));
+        vault.Entries = vault.Entries.filter(e => !drop.has(e.Id));
+        await persistVault();
+        toast(`${stale.length} eski kayıt temizlendi.`);
+        renderWatchtower();
+      }
+    });
+  }
+  for (const r of reminders) {
+    const box = document.createElement("div");
+    box.className = "detail-field";
+    box.style.maxWidth = "820px";
+    box.style.marginBottom = "10px";
+    const row = document.createElement("div");
+    row.className = "field-head";
+    const txt = document.createElement("small");
+    txt.className = "muted";
+    txt.textContent = r.label;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "secondary";
+    btn.textContent = r.btnText;
+    btn.onclick = r.action;
+    row.append(txt, btn);
+    box.append(row);
+    pane.append(box);
+  }
+
   const jump = entry => {
     currentView = "all";
     currentGroup = "";
@@ -1694,7 +1819,7 @@ function renderEntries() {
   }
 }
 
-function createTotpCard(secret) {
+function createTotpCard(secret, entry = null) {
   const card = document.createElement("div");
   card.className = "detail-field totp-card";
   const head = document.createElement("div");
@@ -1702,19 +1827,27 @@ function createTotpCard(secret) {
   const label = document.createElement("span");
   label.className = "field-label";
   label.textContent = "Tek Kullanımlık Kod (2FA / TOTP)";
+  const btnWrap = document.createElement("div");
+  btnWrap.className = "field-actions";
+  let unlocked = !entry?.RequireReprompt;
+  let lastCode = "";
+  const revealBtn = document.createElement("button");
+  revealBtn.type = "button";
+  revealBtn.className = "mini-btn";
+  revealBtn.textContent = "Kodu göster";
   const copyBtn = document.createElement("button");
   copyBtn.type = "button";
   copyBtn.className = "mini-btn";
   copyBtn.textContent = "Kopyala";
-  let lastCode = "";
-  copyBtn.onclick = () => copySecret(lastCode, "2FA kodu");
-  head.append(label, copyBtn);
+  if (entry?.RequireReprompt) btnWrap.append(revealBtn);
+  btnWrap.append(copyBtn);
+  head.append(label, btnWrap);
 
   const row = document.createElement("div");
   row.className = "totp-row";
   const codeEl = document.createElement("div");
   codeEl.className = "totp-code";
-  codeEl.textContent = "··· ···";
+  codeEl.textContent = unlocked ? "··· ···" : "••• •••";
   const timerEl = document.createElement("span");
   timerEl.className = "totp-timer";
   row.append(codeEl, timerEl);
@@ -1727,25 +1860,55 @@ function createTotpCard(secret) {
 
   card.append(head, row, prog);
 
-  const tick = async () => {
-    try {
-      const res = await generateTotpCode(secret);
-      if (!res) return;
-      lastCode = res.code;
-      const half = Math.floor(res.code.length / 2);
-      codeEl.textContent = `${res.code.slice(0, half)} ${res.code.slice(half)}`;
-      timerEl.textContent = `${res.remaining} sn`;
-      fill.style.width = `${Math.max(0, Math.min(100, (res.remaining / res.period) * 100))}%`;
-    } catch (error) {
-      codeEl.textContent = "Geçersiz TOTP";
+  const startTicker = () => {
+    const tick = async () => {
+      try {
+        const res = await generateTotpCode(secret);
+        if (!res) return;
+        lastCode = res.code;
+        const half = Math.floor(res.code.length / 2);
+        codeEl.textContent = `${res.code.slice(0, half)} ${res.code.slice(half)}`;
+        timerEl.textContent = `${res.remaining} sn`;
+        fill.style.width = `${Math.max(0, Math.min(100, (res.remaining / res.period) * 100))}%`;
+      } catch {
+        codeEl.textContent = "Geçersiz TOTP";
+        timerEl.textContent = "";
+        fill.style.width = "0%";
+        clearTotpTimer();
+      }
+    };
+    tick();
+    clearTotpTimer();
+    totpTimer = setInterval(tick, 1000);
+  };
+  revealBtn.onclick = async () => {
+    if (!unlocked) {
+      if (!(await ensureReprompt(entry, "TOTP kodu görüntüleme"))) return;
+      unlocked = true;
+      revealBtn.textContent = "Gizle";
+      startTicker();
+    } else {
+      unlocked = false;
+      lastCode = "";
+      clearTotpTimer();
+      codeEl.textContent = "••• •••";
       timerEl.textContent = "";
       fill.style.width = "0%";
-      clearTotpTimer();
+      revealBtn.textContent = "Kodu göster";
     }
   };
-  tick();
-  clearTotpTimer();
-  totpTimer = setInterval(tick, 1000);
+  copyBtn.onclick = async () => {
+    if (!unlocked) {
+      if (!(await ensureReprompt(entry, "TOTP kodu kopyalama"))) return;
+      unlocked = true;
+      revealBtn.textContent = "Gizle";
+      const res = await generateTotpCode(secret);
+      if (res) lastCode = res.code;
+      startTicker();
+    }
+    copySecret(lastCode, "2FA kodu");
+  };
+  if (unlocked) startTicker();
   return card;
 }
 
@@ -1828,7 +1991,7 @@ function showDetails(entry) {
       field("Parola", entry.Password, { secret: true, label: "Parola", entry }),
       field("Web adresi", entry.Url, { url: true, label: "Web adresi", entry })
     );
-    if (entry.Totp) pane.append(createTotpCard(entry.Totp));
+    if (entry.Totp) pane.append(createTotpCard(entry.Totp, entry));
   } else if (typeMeta.fields.length) {
     for (const def of typeMeta.fields) {
       const val = entry.Fields?.[def.key] || "";
@@ -1855,7 +2018,7 @@ function showDetails(entry) {
     const purge = document.createElement("button");
     purge.className = "danger detail-action";
     purge.textContent = "Kalıcı olarak sil";
-    purge.onclick = async () => { if (!await ensureReprompt(entry, "kalıcı silme")) return; if (!confirm("Bu kayıt kalıcı olarak silinecek. Devam edilsin mi?")) return; vault.Entries = vault.Entries.filter(x => x.Id !== entry.Id); currentId = null; await persistVault(); toast("Kayıt kalıcı olarak silindi."); showDetails(null); };
+    purge.onclick = async () => { if (!await ensureReprompt(entry, "kalıcı silme")) return; if (!await askConfirm("Bu kayıt kalıcı olarak silinecek. Devam edilsin mi?", { title: "Kalıcı olarak sil", okText: "Sil", danger: true })) return; vault.Entries = vault.Entries.filter(x => x.Id !== entry.Id); currentId = null; await persistVault(); toast("Kayıt kalıcı olarak silindi."); showDetails(null); };
     actions.append(restore, purge);
   } else {
     const fav = document.createElement("button");
@@ -1889,7 +2052,8 @@ function showDetails(entry) {
   renderEntries();
 }
 
-function openEntryHistory(entry) {
+async function openEntryHistory(entry) {
+  if (!await ensureReprompt(entry, "sürüm geçmişi")) return;
   const list = $("entryHistoryList");
   list.replaceChildren();
   const versions = Array.isArray(entry.History) ? entry.History : [];
@@ -1919,7 +2083,8 @@ function openEntryHistory(entry) {
 async function restoreEntryVersion(entry, index) {
   const target = entry.History?.[index];
   if (!target) return;
-  if (!confirm("Bu eski sürüm geri yüklenecek; mevcut durum geçmişe kaydedilecek. Devam edilsin mi?")) return;
+  if (!await ensureReprompt(entry, "eski sürüm geri yükleme")) return;
+  if (!await askConfirm("Bu eski sürüm geri yüklenecek; mevcut durum geçmişe kaydedilecek. Devam edilsin mi?", { title: "Eski sürümü geri yükle", okText: "Geri yükle" })) return;
   const now = new Date().toISOString();
   const next = {
     ...entry,
@@ -2211,7 +2376,7 @@ async function openSessionsManager() {
 }
 
 async function revokeActiveSession(sessionId) {
-  if (!confirm("Bu oturum sonlandırılsın mı?")) return;
+  if (!await askConfirm("Bu oturum sonlandırılsın mı?", { title: "Oturumu sonlandır", okText: "Sonlandır", danger: true })) return;
   try {
     await api("/api/sessions/revoke", { method: "POST", body: JSON.stringify({ sessionId }) });
     await openSessionsManager();
@@ -2228,7 +2393,7 @@ async function importExternalVault(file) {
     const defaultGroup = (vault.Groups || ["Kişisel"])[0];
     const parsed = parseExternalImport(file.name, content, defaultGroup);
     if (!parsed.length) { toast("İçe aktarılacak kayıt bulunamadı."); return; }
-    if (!confirm(`${parsed.length} kayıt bulundu. Mevcut kayıtların korunarak kasanın içine eklensin mi?`)) return;
+    if (!await askConfirm(`${parsed.length} kayıt bulundu. Mevcut kayıtların korunarak kasanın içine eklensin mi?`, { title: "İçe aktarma onayı", okText: "Ekle" })) return;
     const existingKeys = new Set((vault.Entries || []).map(e => `${e.Type || "login"}|${(e.Title || "").toLowerCase()}|${(e.Username || "").toLowerCase()}|${(e.Url || "").toLowerCase()}`));
     let added = 0, skipped = 0;
     for (const item of parsed) {
@@ -2249,9 +2414,12 @@ async function importExternalVault(file) {
 }
 
 async function emptyTrashNow() {
-  const count = (vault.Entries || []).filter(e => e.DeletedAt).length;
+  const trashed = (vault.Entries || []).filter(e => e.DeletedAt);
+  const count = trashed.length;
   if (!count) return;
-  if (!confirm(`Son silinenlerdeki ${count} kayıt kalıcı olarak silinecek. Devam edilsin mi?`)) return;
+  const flagged = trashed.find(e => e.RequireReprompt);
+  if (flagged && !(await ensureReprompt(flagged, "çöp kutusunu kalıcı boşaltma"))) return;
+  if (!await askConfirm(`Son silinenlerdeki ${count} kayıt kalıcı olarak silinecek. Devam edilsin mi?`, { title: "Çöp kutusunu boşalt", okText: "Boşalt", danger: true })) return;
   vault.Entries = vault.Entries.filter(e => !e.DeletedAt);
   if (currentId && !vault.Entries.some(e => e.Id === currentId)) currentId = null;
   await persistVault();
@@ -2315,8 +2483,8 @@ function generate() {
   updateStrengthMeter("generator", pw);
 }
 
-async function addGroup() { const name = prompt("Yeni grup adı:"); if (!name?.trim()) return; if (vault.Groups.some(g => g.toLocaleLowerCase("tr-TR") === name.trim().toLocaleLowerCase("tr-TR"))) { toast("Bu grup zaten var."); return; } vault.Groups.push(name.trim()); await persistVault(); renderGroups(); }
-async function removeGroup() { if (!currentGroup) { toast("Önce silmek istediğin grubu seç."); return; } if (vault.Groups.length < 2) { toast("En az bir grup kalmalı."); return; } const replacement = vault.Groups.find(g => g !== currentGroup); if (!confirm(`“${currentGroup}” grubu silinsin mi? İçindeki kayıtlar “${replacement}” grubuna taşınacak.`)) return; vault.Entries.forEach(e => { if (e.Group === currentGroup) e.Group = replacement; }); vault.Groups = vault.Groups.filter(g => g !== currentGroup); currentGroup = replacement; await persistVault(); renderGroups(); }
+async function addGroup() { const name = await askPrompt("Yeni grup", "Grup adı", ""); if (!name?.trim()) return; if (vault.Groups.some(g => g.toLocaleLowerCase("tr-TR") === name.trim().toLocaleLowerCase("tr-TR"))) { toast("Bu grup zaten var."); return; } vault.Groups.push(name.trim()); await persistVault(); renderGroups(); }
+async function removeGroup() { if (!currentGroup) { toast("Önce silmek istediğin grubu seç."); return; } if (vault.Groups.length < 2) { toast("En az bir grup kalmalı."); return; } const replacement = vault.Groups.find(g => g !== currentGroup); if (!await askConfirm(`“${currentGroup}” grubu silinsin mi? İçindeki kayıtlar “${replacement}” grubuna taşınacak.`, { title: "Grubu sil", okText: "Sil", danger: true })) return; vault.Entries.forEach(e => { if (e.Group === currentGroup) e.Group = replacement; }); vault.Groups = vault.Groups.filter(g => g !== currentGroup); currentGroup = replacement; await persistVault(); renderGroups(); }
 function logout(inactive = false) { const mins = effectiveIdleMinutes(); const request = api("/api/logout", { method: "POST", body: "{}" }).catch(() => {}); sessionStorage.removeItem("kasa-session-password"); closeApp(); if (inactive) message(`Kasa ${mins} dakika işlem yapılmadığı için kilitlendi.`, false); return request; }
 function hasOpenDialog() { return Array.from(document.querySelectorAll("dialog")).some(d => d.open); }
 function wireShortcuts() {
@@ -2359,6 +2527,12 @@ function wire() {
   });
   $("closeReprompt").onclick = $("cancelReprompt").onclick = () => finishReprompt(false);
   $("repromptDialog").addEventListener("cancel", event => { event.preventDefault(); finishReprompt(false); });
+  $("acceptConfirm").onclick = () => finishConfirm(true);
+  $("closeConfirm").onclick = $("cancelConfirm").onclick = () => finishConfirm(false);
+  $("confirmDialog").addEventListener("cancel", event => { event.preventDefault(); finishConfirm(false); });
+  $("promptForm").addEventListener("submit", event => { event.preventDefault(); finishPrompt($("promptInput").value); });
+  $("closePrompt").onclick = $("cancelPrompt").onclick = () => finishPrompt(null);
+  $("promptDialog").addEventListener("cancel", event => { event.preventDefault(); finishPrompt(null); });
   for (const eventName of ["pointerdown", "keydown", "input", "touchstart"]) document.addEventListener(eventName, resetIdleLock, { passive: true });
   document.addEventListener("visibilitychange", () => { if (!document.hidden && user && !checkIdleLock()) pingSession(); });
   $("chooseLater").onclick = () => $("conflictDialog").close();

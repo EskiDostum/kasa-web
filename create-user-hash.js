@@ -1,7 +1,8 @@
 "use strict";
 const crypto = require("node:crypto");
 const readline = require("node:readline");
-const ITERATIONS = 600000;
+const { KDF_ITERATIONS, createPasswordHash, createAuthV2Hash, deriveClientAuthKeyV2 } = require("./lib/auth-hash");
+const useV2 = process.argv.includes("--v2");
 const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
 const prompt = text => new Promise(resolve => rl.question(text, resolve));
 function secretPrompt(text) {
@@ -20,10 +21,16 @@ async function main() {
   rl.close();
   const password = await secretPrompt("Bu hesap için güçlü ana parola (gizli): ");
   if (password.length < 12) throw new Error("En az 12 karakter kullan.");
-  const salt = crypto.randomBytes(16);
-  const digest = await new Promise((resolve, reject) => crypto.pbkdf2(password, salt, ITERATIONS, 32, "sha256", (err, key) => err ? reject(err) : resolve(key)));
+  let hash;
+  if (useV2) {
+    const authSalt = crypto.randomBytes(16).toString("base64");
+    const authKey = deriveClientAuthKeyV2(password, authSalt, KDF_ITERATIONS);
+    hash = await createAuthV2Hash(authSalt, authKey, KDF_ITERATIONS);
+  } else {
+    hash = await createPasswordHash(password);
+  }
   const envName = user === "alper" ? "ALPER_PASSWORD_HASH" : user === "qorvena" ? "QORVENA_PASSWORD_HASH" : "DODO_PASSWORD_HASH";
-  process.stdout.write(`\n${envName}=pbkdf2-sha256$${ITERATIONS}$${salt.toString("base64")}$${digest.toString("base64")}\n`);
+  process.stdout.write(`\n${envName}=${hash}\n`);
   rl.close();
 }
 main().catch(error => { process.stderr.write(error.message + "\n"); rl.close(); process.exitCode = 1; });

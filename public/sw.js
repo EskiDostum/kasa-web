@@ -1,6 +1,6 @@
 "use strict";
-const CACHE = "kasa-shell-v16";
-const SHELL = ["/", "/styles.css", "/app.js", "/manifest.webmanifest"];
+const CACHE = "kasa-shell-v17";
+const SHELL = ["/", "/styles.css", "/app.js", "/manifest.webmanifest", "/icons/icon-192.svg", "/icons/icon-512.svg"];
 
 function cacheKeyFor(pathname) {
   return SHELL.includes(pathname) ? pathname : null;

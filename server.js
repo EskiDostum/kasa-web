@@ -8,6 +8,24 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { URL } = require("node:url");
 
+const {
+  KDF_ITERATIONS,
+  isExactBase64,
+  parsePasswordHash,
+  verifyPassword,
+  verifyAuthKeyV2,
+  verifyAuthCredential,
+  createPasswordHash,
+  createAuthV2Hash,
+  authHashTag
+} = require("./lib/auth-hash");
+const { fetchHibpRange } = require("./lib/hibp");
+const {
+  parseAuthenticatorData,
+  verifyWebAuthnRegistration,
+  verifyWebAuthnAssertion
+} = require("./lib/webauthn");
+
 const ROOT = __dirname;
 const PORT = Number(process.env.PORT || 8787);
 const HOST = process.env.HOST || (process.env.NODE_ENV === "production" ? "0.0.0.0" : "127.0.0.1");
@@ -21,9 +39,10 @@ const SESSION_IDLE_MINUTES = parseBoundedMinutes(process.env.SESSION_IDLE_MINUTE
 const SESSION_MAX_MINUTES = parseBoundedMinutes(process.env.SESSION_MAX_MINUTES, 480, SESSION_IDLE_MINUTES, 720);
 const SESSION_MS = SESSION_IDLE_MINUTES * 60 * 1000;
 const ABSOLUTE_SESSION_MS = SESSION_MAX_MINUTES * 60 * 1000;
-const MAX_SESSIONS = 256;
+const MAX_SESSIONS = 384;
+const MAX_SESSIONS_PER_USER = 10;
+const MAX_PASSKEY_CHALLENGES_PER_USER = 64;
 const MAX_LOGIN_FAILURES = 2048;
-const KDF_ITERATIONS = 600000;
 const sessions = new Map();
 const loginFailures = new Map();
 const deviceChallenges = new Map();
@@ -111,150 +130,14 @@ function bodyJson(req, max = 2 * 1024 * 1024) {
 }
 const RP_ID = new URL(PUBLIC_ORIGIN).hostname;
 const passkeyChallenges = new Map();
-function isExactBase64(value, byteLength) {
-  if (typeof value !== "string" || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(value)) return false;
-  const buf = Buffer.from(value, "base64");
-  return buf.length === byteLength && buf.toString("base64") === value;
-}
-function parsePasswordHash(value) {
-  const fields = String(value).split("$");
-  if (fields.length === 4 && fields[0] === "pbkdf2-sha256") {
-    const iterations = Number(fields[1]);
-    const salt = Buffer.from(fields[2], "base64");
-    const digest = Buffer.from(fields[3], "base64");
-    if (!Number.isInteger(iterations) || iterations < KDF_ITERATIONS || iterations > 1200000 || salt.length < 16 || digest.length !== 32 || salt.toString("base64") !== fields[2] || digest.toString("base64") !== fields[3]) return null;
-    return { mode: "legacy", iterations, salt, digest };
-  }
-  if (fields.length === 7 && fields[0] === "authv2" && fields[3] === "pbkdf2-sha256") {
-    const authSalt = fields[1];
-    const clientIterations = Number(fields[2]);
-    const serverIterations = Number(fields[4]);
-    const salt = Buffer.from(fields[5], "base64");
-    const digest = Buffer.from(fields[6], "base64");
-    if (!isExactBase64(authSalt, 16) || !Number.isInteger(clientIterations) || clientIterations < 310000 || clientIterations > 2000000 || !Number.isInteger(serverIterations) || serverIterations < 100000 || serverIterations > 1200000 || salt.length < 16 || digest.length !== 32 || salt.toString("base64") !== fields[5] || digest.toString("base64") !== fields[6]) return null;
-    return { mode: "v2", authSalt, clientIterations, iterations: serverIterations, salt, digest };
-  }
-  return null;
-}
-function verifyPassword(password, value) {
-  const parsed = parsePasswordHash(value);
-  if (!parsed || parsed.mode !== "legacy" || typeof password !== "string" || password.length > 1024) return Promise.resolve(false);
-  return new Promise((resolve, reject) => crypto.pbkdf2(password, parsed.salt, parsed.iterations, 32, "sha256", (err, actual) => {
-    if (err) return reject(err);
-    resolve(crypto.timingSafeEqual(actual, parsed.digest));
-  }));
-}
-function verifyAuthKeyV2(authKeyB64, value) {
-  const parsed = parsePasswordHash(value);
-  if (!parsed || parsed.mode !== "v2" || !isExactBase64(authKeyB64, 32)) return Promise.resolve(false);
-  const keyBytes = Buffer.from(authKeyB64, "base64");
-  return new Promise((resolve, reject) => crypto.pbkdf2(keyBytes, parsed.salt, parsed.iterations, 32, "sha256", (err, actual) => {
-    keyBytes.fill(0);
-    if (err) return reject(err);
-    resolve(crypto.timingSafeEqual(actual, parsed.digest));
-  }));
-}
-function verifyAuthCredential(body, storedHash) {
-  const parsed = parsePasswordHash(storedHash);
-  if (!parsed) return Promise.resolve(false);
-  if (parsed.mode === "v2") return verifyAuthKeyV2(body?.authKey, storedHash);
-  const password = typeof body === "string" ? body : (typeof body?.password === "string" ? body.password : "");
-  return verifyPassword(password, storedHash);
-}
-function createPasswordHash(password) {
-  const salt = crypto.randomBytes(16);
-  return new Promise((resolve, reject) => crypto.pbkdf2(password, salt, KDF_ITERATIONS, 32, "sha256", (err, digest) => {
-    if (err) return reject(err);
-    resolve(`pbkdf2-sha256$${KDF_ITERATIONS}$${salt.toString("base64")}$${digest.toString("base64")}`);
-  }));
-}
-function createAuthV2Hash(authSaltB64, authKeyB64, clientIterations = KDF_ITERATIONS) {
-  if (!isExactBase64(authSaltB64, 16) || !isExactBase64(authKeyB64, 32) || !Number.isInteger(clientIterations) || clientIterations < 310000 || clientIterations > 2000000) {
-    throw Object.assign(new Error("Auth v2 parametreleri geçersiz."), { status: 400 });
-  }
-  const serverSalt = crypto.randomBytes(16);
-  const serverIterations = 100000;
-  const keyBytes = Buffer.from(authKeyB64, "base64");
-  return new Promise((resolve, reject) => crypto.pbkdf2(keyBytes, serverSalt, serverIterations, 32, "sha256", (err, digest) => {
-    keyBytes.fill(0);
-    if (err) return reject(err);
-    resolve(`authv2$${authSaltB64}$${clientIterations}$pbkdf2-sha256$${serverIterations}$${serverSalt.toString("base64")}$${digest.toString("base64")}`);
-  }));
-}
 function dummyAuthSalt(username) {
   return crypto.createHmac("sha256", SESSION_SECRET || "kasa-dummy-auth-params").update("auth-salt:" + String(username || "")).digest().subarray(0, 16).toString("base64");
-}
-async function fetchHibpRange(prefix, fetchImpl = fetch) {
-  const clean = String(prefix || "").toUpperCase();
-  if (!/^[0-9A-F]{5}$/.test(clean)) throw Object.assign(new Error("HIBP öneki 5 hex karakter olmalı."), { status: 400 });
-  let response;
-  try {
-    response = await fetchImpl(`https://api.pwnedpasswords.com/range/${clean}`, {
-      method: "GET",
-      redirect: "error",
-      headers: { "Add-Padding": "true", "User-Agent": "kasa-web-watchtower/1.0" },
-      signal: AbortSignal.timeout(5000)
-    });
-  } catch {
-    throw Object.assign(new Error("HIBP servisine ulaşılamadı; yerel Watchtower kontrolleri çalışmaya devam ediyor."), { status: 502 });
-  }
-  if (!response.ok) throw Object.assign(new Error("HIBP servisi geçici olarak yanıt veremedi."), { status: 502 });
-  const text = await response.text();
-  if (Buffer.byteLength(text, "utf8") > 262144) throw Object.assign(new Error("HIBP yanıtı beklenenden büyük."), { status: 502 });
-  const lines = text.split(/\r?\n/).map(line => line.trim().toUpperCase()).filter(line => /^[0-9A-F]{35}:\d+$/.test(line));
-  return { prefix: clean, suffixes: lines.join("\n") };
-}
-function sha256Buf(data) { return crypto.createHash("sha256").update(data).digest(); }
-function base64urlToBuf(value, label = "WebAuthn verisi") {
-  if (typeof value !== "string" || !/^[A-Za-z0-9_-]+$/.test(value) || value.length % 4 === 1) throw new Error(`${label} geçersiz.`);
-  return Buffer.from(value, "base64url");
-}
-function parseAuthenticatorData(buf) {
-  if (!Buffer.isBuffer(buf) || buf.length < 37) throw new Error("WebAuthn authenticatorData geçersiz.");
-  const rpIdHash = buf.subarray(0, 32);
-  const flags = buf[32];
-  const signCount = buf.readUInt32BE(33);
-  return { rpIdHash, flags, userPresent: !!(flags & 0x01), userVerified: !!(flags & 0x04), signCount };
-}
-function verifyWebAuthnClientData(clientDataB64u, expectedType, expectedChallenge, expectedOrigin) {
-  const clientBuf = base64urlToBuf(clientDataB64u, "clientDataJSON");
-  let data;
-  try { data = JSON.parse(clientBuf.toString("utf8")); } catch { throw new Error("WebAuthn clientDataJSON okunamadı."); }
-  if (!data || data.type !== expectedType || data.origin !== expectedOrigin || data.crossOrigin === true) throw new Error("WebAuthn kaynak veya tür doğrulanamadı.");
-  if (typeof data.challenge !== "string" || !secretMatches(expectedChallenge, data.challenge)) throw new Error("WebAuthn challenge uyuşmuyor.");
-  return clientBuf;
-}
-function verifyWebAuthnRegistration(input, expected) {
-  verifyWebAuthnClientData(input?.clientDataJSON, "webauthn.create", expected.expectedChallenge, expected.expectedOrigin);
-  const authBuf = base64urlToBuf(input?.authenticatorData, "authenticatorData");
-  const authData = parseAuthenticatorData(authBuf);
-  const expectedHash = sha256Buf(expected.expectedRpId);
-  if (!crypto.timingSafeEqual(authData.rpIdHash, expectedHash)) throw new Error("WebAuthn rpIdHash uyuşmuyor.");
-  if (!authData.userPresent) throw new Error("WebAuthn kullanıcı onayı (UP) eksik.");
-  const spkiBuf = base64urlToBuf(input?.publicKeySpki, "publicKeySpki");
-  const pubKey = crypto.createPublicKey({ key: spkiBuf, format: "der", type: "spki" });
-  if (!["ec", "rsa"].includes(pubKey.asymmetricKeyType)) throw new Error("Desteklenmeyen passkey anahtar türü.");
-  return { signCount: authData.signCount, publicKeySpki: spkiBuf.toString("base64url") };
-}
-function verifyWebAuthnAssertion(input, expected) {
-  const clientBuf = verifyWebAuthnClientData(input?.clientDataJSON, "webauthn.get", expected.expectedChallenge, expected.expectedOrigin);
-  const authBuf = base64urlToBuf(input?.authenticatorData, "authenticatorData");
-  const authData = parseAuthenticatorData(authBuf);
-  const expectedHash = sha256Buf(expected.expectedRpId);
-  if (!crypto.timingSafeEqual(authData.rpIdHash, expectedHash)) throw new Error("WebAuthn rpIdHash uyuşmuyor.");
-  if (!authData.userPresent) throw new Error("WebAuthn kullanıcı onayı (UP) eksik.");
-  const spkiBuf = base64urlToBuf(expected.publicKeySpki, "publicKeySpki");
-  const pubKey = crypto.createPublicKey({ key: spkiBuf, format: "der", type: "spki" });
-  const sigBuf = base64urlToBuf(input?.signature, "signature");
-  const signedData = Buffer.concat([authBuf, sha256Buf(clientBuf)]);
-  if (!crypto.verify("sha256", signedData, pubKey, sigBuf)) throw new Error("WebAuthn imzası geçersiz.");
-  const stored = Number(expected.storedSignCount || 0);
-  if ((stored > 0 || authData.signCount > 0) && authData.signCount <= stored) throw new Error("WebAuthn sayaç değeri geri gitmiş (olası klon anahtar).");
-  return { signCount: authData.signCount };
 }
 function issuePasskeyChallenge(username, purpose) {
   const now = Date.now();
   for (const [id, rec] of passkeyChallenges) if (rec.expiresAt <= now) passkeyChallenges.delete(id);
+  const perUser = [...passkeyChallenges.entries()].filter(([, rec]) => rec.username === username);
+  while (perUser.length >= MAX_PASSKEY_CHALLENGES_PER_USER) { const [oldId] = perUser.shift(); passkeyChallenges.delete(oldId); }
   while (passkeyChallenges.size >= 512) passkeyChallenges.delete(passkeyChallenges.keys().next().value);
   const challengeId = crypto.randomBytes(24).toString("base64url");
   const challenge = crypto.randomBytes(32).toString("base64url");
@@ -292,13 +175,16 @@ async function authorized(req, options = {}) {
   const now = Date.now();
   let session = sessions.get(sid);
   if (!session) {
-    for (const account of Object.values(users)) {
+    for (const [accountName, account] of Object.entries(users)) {
       if (!account.url || !account.token) continue;
       try {
         const result = await sql(account, "SELECT user_id,username,device_id,created_at,expires_at,absolute_expires_at FROM kasa_sessions WHERE sid=?", [arg("text", sid)]);
         const row = result.rows?.[0];
         if (row) {
-          session = { username: cell(row[1]), userId: cell(row[0]), deviceId: cell(row[2]), createdAt: Number(cell(row[3])), expires: Number(cell(row[4])), absoluteExpires: Number(cell(row[5])) };
+          const rowUserId = cell(row[0]);
+          const rowUsername = cell(row[1]);
+          if (rowUserId !== account.id || rowUsername !== accountName) continue;
+          session = { username: rowUsername, userId: rowUserId, deviceId: cell(row[2]), createdAt: Number(cell(row[3])), expires: Number(cell(row[4])), absoluteExpires: Number(cell(row[5])) };
           sessions.set(sid, session);
           break;
         }
@@ -608,13 +494,21 @@ async function rotateVaultPassword(user, data, passwordHash) {
   return { conflict: false, current: verified };
 }
 function staticFile(res, pathname) {
-  const routes = { "/": "index.html", "/app.js": "app.js", "/styles.css": "styles.css", "/sw.js": "sw.js", "/manifest.webmanifest": "manifest.webmanifest" };
+  const routes = {
+    "/": "index.html",
+    "/app.js": "app.js",
+    "/styles.css": "styles.css",
+    "/sw.js": "sw.js",
+    "/manifest.webmanifest": "manifest.webmanifest",
+    "/icons/icon-192.svg": "icons/icon-192.svg",
+    "/icons/icon-512.svg": "icons/icon-512.svg"
+  };
   const file = routes[pathname];
   if (!file) return false;
   const full = path.join(ROOT, "public", file);
   fs.readFile(full, (err, data) => {
     if (err) { res.writeHead(404); return res.end(); }
-    const type = file.endsWith(".js") ? "text/javascript; charset=utf-8" : file.endsWith(".css") ? "text/css; charset=utf-8" : file.endsWith(".webmanifest") ? "application/manifest+json; charset=utf-8" : "text/html; charset=utf-8";
+    const type = file.endsWith(".js") ? "text/javascript; charset=utf-8" : file.endsWith(".css") ? "text/css; charset=utf-8" : file.endsWith(".svg") ? "image/svg+xml" : file.endsWith(".webmanifest") ? "application/manifest+json; charset=utf-8" : "text/html; charset=utf-8";
     const revalidate = ["index.html", "app.js", "sw.js"].includes(file);
     const headers = { "Content-Type": type, "Cache-Control": revalidate ? "no-cache" : "public, max-age=3600", ...securityHeaders() };
     res.writeHead(200, headers);
@@ -750,7 +644,7 @@ const server = http.createServer(async (req, res) => {
       if (!SESSION_SECRET || SESSION_SECRET.length < 32) return send(res, 503, { error: "Sunucu oturum anahtarı yapılandırılmamış." });
       for (const [sid, session] of sessions) if (session.expires < now || session.createdAt + ABSOLUTE_SESSION_MS < now) sessions.delete(sid);
       const userSessions = [...sessions.entries()].filter(([, session]) => session.username === username);
-      while (userSessions.length >= 10) { const [sid] = userSessions.shift(); sessions.delete(sid); }
+      while (userSessions.length >= MAX_SESSIONS_PER_USER) { const [sid] = userSessions.shift(); sessions.delete(sid); }
       while (sessions.size >= MAX_SESSIONS) sessions.delete(sessions.keys().next().value);
       const sid = crypto.randomBytes(32).toString("base64url");
       const absoluteExpires = now + ABSOLUTE_SESSION_MS;
@@ -758,7 +652,7 @@ const server = http.createServer(async (req, res) => {
       sessions.set(sid, session);
       try { await sql(user, "INSERT INTO kasa_sessions(sid,user_id,username,device_id,created_at,expires_at,absolute_expires_at) VALUES(?,?,?,?,?,?,?)", [arg("text", sid), arg("text", user.id), arg("text", username), arg("text", body.deviceId), arg("integer", now), arg("integer", session.expires), arg("integer", absoluteExpires)]); } catch {}
       const signature = crypto.createHmac("sha256", SESSION_SECRET).update(sid).digest("base64url");
-      return send(res, 200, { username, userId: user.id, idleMinutes: SESSION_IDLE_MINUTES, maxMinutes: SESSION_MAX_MINUTES }, { "Set-Cookie": `${sessionCookieName()}=${encodeURIComponent(sid + "." + signature)}; ${cookieFlags()}` });
+      return send(res, 200, { username, userId: user.id, idleMinutes: SESSION_IDLE_MINUTES, maxMinutes: SESSION_MAX_MINUTES, authTag: authHashTag(passwordHash) }, { "Set-Cookie": `${sessionCookieName()}=${encodeURIComponent(sid + "." + signature)}; ${cookieFlags()}` });
     }
     if (req.method === "POST" && url.pathname === "/api/logout") {
       const auth = await authorized(req, { touch: false });
@@ -812,7 +706,7 @@ const server = http.createServer(async (req, res) => {
       loginFailures.delete(bucket);
       for (const [sid, session] of sessions) if (session.username === auth.username && session !== auth) sessions.delete(sid);
       try { await sql(account, "DELETE FROM kasa_sessions WHERE username=? AND sid<>?", [arg("text", auth.username), arg("text", cookie(req, sessionCookieName()).split(".")[0])]); } catch {}
-      return send(res, 200, { revision: result.current.revision, authMode: useV2 ? "v2" : "legacy" });
+      return send(res, 200, { revision: result.current.revision, authMode: useV2 ? "v2" : "legacy", authTag: authHashTag(nextHash) });
     }
     if (req.method === "POST" && url.pathname === "/api/password/upgrade-auth") {
       if (!auth) return send(res, 401, { error: "Oturum açılmalı." });
@@ -834,7 +728,7 @@ const server = http.createServer(async (req, res) => {
       if (Number(result.affected_row_count) !== 1) return send(res, 409, { error: "Kasa kaydı bulunamadı." });
       try { await sql(account, "UPDATE kasa_vault_history SET password_hash=? WHERE user_id=? AND password_hash=?", [arg("text", nextHash), arg("text", account.id), arg("text", currentHash)]); } catch {}
       loginFailures.delete(bucket);
-      return send(res, 200, { upgraded: true, authMode: "v2" });
+      return send(res, 200, { upgraded: true, authMode: "v2", authTag: authHashTag(nextHash) });
     }
     if (req.method === "POST" && url.pathname === "/api/watchtower/pwned-range") {
       if (!auth) return send(res, 401, { error: "Oturum açılmalı." });

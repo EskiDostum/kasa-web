@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 192 192" role="img" aria-label="Kasa">
+  <rect width="192" height="192" rx="40" fill="#171916"/>
+  <path d="M96 28l54 22v42c0 35.8-22.9 66.8-54 76-31.1-9.2-54-40.2-54-76V50l54-22z" fill="#23322e" stroke="#6ee7c8" stroke-width="8" stroke-linejoin="round"/>
+  <circle cx="96" cy="88" r="16" fill="#6ee7c8"/>
+  <rect x="89" y="96" width="14" height="28" rx="6" fill="#6ee7c8"/>
+</svg>

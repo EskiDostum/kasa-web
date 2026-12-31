@@ -155,3 +155,43 @@ test("app.js wires Auth v2, Master Password Re-prompt, opt-in HIBP, and Passkey 
   assert.match(app, /registerPasskey\(/);
   assert.match(app, /requestPasskeyAssertion\(/);
 });
+
+test("hardening fixes: Passkey blocks offline fallback, TOTP/history/trash enforce reprompt, no native confirm/prompt", () => {
+  const app = fs.readFileSync("public/app.js", "utf8");
+  const server = fs.readFileSync("server.js", "utf8");
+  assert.doesNotMatch(app, /\b(confirm|prompt)\(/);
+  assert.match(app, /err\.code = "PASSKEY_REQUIRED"/);
+  assert.match(app, /err\.code = "PASSKEY_FAILED"/);
+  assert.match(app, /e\.code === "PASSKEY_REQUIRED" \|\| e\.code === "PASSKEY_FAILED"/);
+  assert.match(app, /createTotpCard\(entry\.Totp, entry\)/);
+  assert.match(app, /ensureReprompt\(entry, "sürüm geçmişi"\)/);
+  assert.match(app, /ensureReprompt\(flagged, "çöp kutusunu kalıcı boşaltma"\)/);
+  assert.match(app, /staleTrashEntries\(\)/);
+  assert.match(app, /needsVerifierRefresh/);
+  assert.match(server, /rowUserId !== account\.id \|\| rowUsername !== accountName/);
+  assert.match(server, /MAX_SESSIONS_PER_USER/);
+  assert.match(server, /MAX_PASSKEY_CHALLENGES_PER_USER/);
+  assert.match(server, /authTag: authHashTag\(/);
+});
+
+test("lib modules, PWA SVG icons, manifest, and create-user-hash --v2 are properly wired", async () => {
+  const { deriveClientAuthKeyV2, authHashTag } = require("../lib/auth-hash");
+  const salt = crypto.randomBytes(16).toString("base64");
+  const k1 = deriveClientAuthKeyV2("test-password-123", salt, 310000);
+  const k2 = deriveClientAuthKeyV2("test-password-123", salt, 310000);
+  assert.equal(k1, k2);
+  assert.equal(Buffer.from(k1, "base64").length, 32);
+  assert.equal(authHashTag("sample").length, 16);
+
+  const manifest = JSON.parse(fs.readFileSync("public/manifest.webmanifest", "utf8"));
+  assert.equal(manifest.icons.length, 2);
+  assert.ok(fs.existsSync("public/icons/icon-192.svg"));
+  assert.ok(fs.existsSync("public/icons/icon-512.svg"));
+  const sw = fs.readFileSync("public/sw.js", "utf8");
+  assert.match(sw, /icon-192\.svg/);
+  assert.match(sw, /icon-512\.svg/);
+
+  const hashScript = fs.readFileSync("create-user-hash.js", "utf8");
+  assert.match(hashScript, /--v2/);
+  assert.match(hashScript, /createAuthV2Hash/);
+});
