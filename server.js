@@ -232,7 +232,10 @@ async function sql(user, statement, args = []) {
   if (!response.ok) throw Object.assign(new Error("Turso isteği başarısız oldu (HTTP " + response.status + ")."), { status: 502 });
   const root = await response.json();
   const first = root && Array.isArray(root.results) && root.results[0];
-  if (!first || first.type !== "ok" || !first.response || !first.response.result) throw Object.assign(new Error("Turso SQL yanıtı doğrulanamadı."), { status: 502 });
+  if (!first || first.type !== "ok" || !first.response || !first.response.result) {
+    const rawDetail = first && first.error && typeof first.error.message === "string" ? first.error.message : (first ? `type=${first.type}` : "empty-results");
+    throw Object.assign(new Error("Turso SQL yanıtı doğrulanamadı."), { status: 502, logDetail: rawDetail });
+  }
   return first.response.result;
 }
 function cell(value) { if (value && typeof value === "object" && value.type === "null") return null; return value && typeof value === "object" && "value" in value ? value.value : value; }
@@ -982,9 +985,16 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "GET" && url.pathname === "/api/health") return send(res, 200, { ok: true });
     return send(res, 404, { error: "Bulunamadı." });
   } catch (error) {
-    const status = Number(error.status);
+    const status = Number(error?.status);
     const clientError = status >= 400 && status < 500;
     const unavailable = status === 503;
+    if (!clientError) {
+      const redact = value => String(value || "").replace(/(?:https?|libsql):\/\/\S+/gi, "[url]").replace(/Bearer\s+\S+/gi, "Bearer [redacted]").slice(0, 180);
+      const detail = error?.logDetail ? ` detail=${redact(error.logDetail)}` : "";
+      const code = error?.code ? ` code=${redact(error.code)}` : "";
+      const name = error?.name ? ` name=${redact(error.name)}` : "";
+      console.error(`[kasa-api] ${req.method} ${url.pathname} status=${Number.isFinite(status) ? status : 500}${name}${code} msg=${redact(error?.message)}${detail}`);
+    }
     return send(res, clientError || unavailable ? status : 500, { error: clientError || unavailable ? error.message : "İstek tamamlanamadı." });
   }
 });
