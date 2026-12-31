@@ -26,7 +26,7 @@ Create a separate web-only Turso database for each enabled account and use its U
 
 Run `security-schema.sql` in each new web-only Turso database before using the app. It creates the empty vault table and device-management tables. The API does not create or alter tables automatically. Do not run this as a way to reuse a desktop database; configure separate web databases instead.
 
-The first successful web login creates a new, empty vault in the web database. Its payload is base64-encoded JSON containing an encrypted envelope using PBKDF2-HMAC-SHA256 with 600,000 iterations, AES-256-CBC encryption, and HMAC-SHA256 authentication. The desktop database and its vault contents are not imported.
+The first successful web login creates a new, empty vault in the web database. Its payload is base64-encoded JSON containing a `Version: 3` encrypted envelope using PBKDF2-HMAC-SHA256 (600,000 iterations), `HKDF-SHA256` key derivation, and `AES-256-GCM` authenticated encryption with header/salt `AAD` (plus optional opt-in 128-bit `2SKD` Secret Key). Legacy `Version: 1` (310,000 iterations) and `Version: 2` (600,000 iterations, `AES-256-CBC` + `HMAC-SHA256`) vaults remain permanently readable and archive an untouched `pre-migration:...` backup before upgrading in place. The desktop database and its vault contents are not imported.
 
 ## Deployment requirements
 
@@ -58,6 +58,7 @@ After a successful first online login, the browser caches the app shell (matched
 - **Local Watchtower**: Client-side security health dashboard scoring weak/reused passwords, `http://` URLs, logins missing TOTP, expiring cards/licenses, and duplicate entries without sending vault data externally.
 - **Entry History & External Import**: Keeps the last 10 versions per entry with one-click restore, and imports Bitwarden JSON or CSV exports without deleting existing items.
 - **Sessions & Audit UI**: Adds authenticated `GET /api/sessions`, `POST /api/sessions/revoke` (using hashed session fingerprints), and `GET /api/audit` endpoints backed by existing tables.
+- **Version 3 AEAD, Opt-in Secret Key (2SKD) & Emergency Kit**: New writes use `AES-256-GCM` with `AAD` bound to header fields and salt. Users can optionally enable a 128-bit client-side Secret Key (`K3-...`) combined via `HKDF-SHA256` XOR; enabling requires downloading an offline printable HTML Emergency Kit (without inline scripts or the master password). Every write and migration runs round-trip decryption verification first, and immutable golden test vectors guard `v1`, `v2`, `v3`, and `v3+2SKD` backward compatibility.
 
 ## Changing the master password
 

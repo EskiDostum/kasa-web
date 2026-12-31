@@ -5,7 +5,7 @@ const IDLE_LOCK_MS = 10 * 60 * 1000;
 const SESSION_KEEP_ALIVE_MS = 30 * 1000;
 const DB_NAME = "kasa-web-local-v2";
 let db, user, vault = { Entries: [], Groups: ["Kişisel", "Alışveriş", "Aile", "Sosyal medya"] };
-let keyParts = null, snapshot = null, currentId = null, currentView = "all", currentGroup = "", currentCategory = "", currentSort = "favorites", generatorMode = "random", clipboardTimer, clipboardNonce = 0, totpTimer = null, largeTypeSecret = "", toastTimer, idleTimer, keepAliveTimer, pairingTimer, pairingRequest = null, syncing = false, masterPassword = "";
+let keyParts = null, snapshot = null, currentId = null, currentView = "all", currentGroup = "", currentCategory = "", currentSort = "favorites", generatorMode = "random", clipboardTimer, clipboardNonce = 0, totpTimer = null, largeTypeSecret = "", toastTimer, idleTimer, keepAliveTimer, pairingTimer, pairingRequest = null, syncing = false, masterPassword = "", activeSecretKey = "", pendingSecretKey = "", emergencyKitDownloaded = false, secretKeyPromptResolver = null;
 
 function b64(bytes) { let s = ""; for (const b of new Uint8Array(bytes)) s += String.fromCharCode(b); return btoa(s); }
 function un64(text, label = "Veri") { if (typeof text !== "string" || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(text)) throw new Error(`${label} Base64 biçiminde geçersiz.`); try { return Uint8Array.from(atob(text), c => c.charCodeAt(0)); } catch { throw new Error(`${label} Base64 biçiminde çözülemedi.`); } }
@@ -21,35 +21,111 @@ function deviceKeyName(username) { return "device-key:" + username; }
 async function getOrCreateDeviceKey(username) { const saved = await getLocal(deviceKeyName(username)); if (saved?.privateKey && saved?.publicKey && saved?.deviceId) return saved; const pair = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, false, ["sign", "verify"]); const device = { deviceId: b64url(randomBytes(24)), privateKey: pair.privateKey, publicKey: await crypto.subtle.exportKey("jwk", pair.publicKey) }; await putLocal(deviceKeyName(username), device); return device; }
 async function signedDeviceChallenge(username, device, purpose) { const challenge = await api("/api/device/challenge", { method: "POST", body: JSON.stringify({ username, deviceId: device.deviceId, purpose }) }); const signature = await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, device.privateKey, un64url(challenge.challenge)); return { challengeId: challenge.challengeId, signature: b64url(signature) }; }
 async function derive(password, salt, iterations, bits) { const material = await crypto.subtle.importKey("raw", bytesOf(password), "PBKDF2", false, ["deriveBits"]); return new Uint8Array(await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt, iterations }, material, bits)); }
-async function deriveVaultKey(password, salt, iterations) { const raw = await derive(password, un64(salt, "Kasa tuzu"), iterations, 512); const aes = await crypto.subtle.importKey("raw", raw.slice(0, 32), { name: "AES-CBC" }, false, ["encrypt", "decrypt"]); const mac = await crypto.subtle.importKey("raw", raw.slice(32), { name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"]); keyParts = { aes, mac }; raw.fill(0); }
+const SECRET_KEY_ALPHA = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+function encodeSecretKeyBytes(bytes) {
+  let bits = 0, val = 0, out = "";
+  for (const b of bytes) {
+    val = (val << 8) | b;
+    bits += 8;
+    while (bits >= 5) { out += SECRET_KEY_ALPHA[(val >>> (bits - 5)) & 31]; bits -= 5; }
+  }
+  if (bits > 0) out += SECRET_KEY_ALPHA[(val << (5 - bits)) & 31];
+  return out;
+}
+function formatSecretKey(bytes) {
+  const s = encodeSecretKeyBytes(bytes);
+  return `K3-${s.slice(0, 5)}-${s.slice(5, 10)}-${s.slice(10, 15)}-${s.slice(15, 20)}-${s.slice(20)}`;
+}
+function generateSecretKey() {
+  return formatSecretKey(randomBytes(16));
+}
+function decodeSecretKey(raw) {
+  const cleaned = String(raw || "").toUpperCase().replace(/^K3[-_\s]*/i, "").replace(/[\s-]/g, "");
+  if (cleaned.length !== 26) throw new Error("Secret Key biçimi geçersiz (26 karakterli K3-... olmalı).");
+  let bits = 0, value = 0;
+  const out = [];
+  for (const ch of cleaned) {
+    const idx = SECRET_KEY_ALPHA.indexOf(ch);
+    if (idx === -1) throw new Error("Secret Key geçersiz karakter içeriyor.");
+    value = (value << 5) | idx;
+    bits += 5;
+    if (bits >= 8) { out.push((value >>> (bits - 8)) & 0xff); bits -= 8; }
+  }
+  if (out.length !== 16) throw new Error("Secret Key 128-bit uzunluğunda değil.");
+  return new Uint8Array(out);
+}
+async function hkdf256(ikm, saltBytes, info) {
+  const key = await crypto.subtle.importKey("raw", ikm, "HKDF", false, ["deriveBits"]);
+  return new Uint8Array(await crypto.subtle.deriveBits({ name: "HKDF", hash: "SHA-256", salt: saltBytes, info: bytesOf(info) }, key, 256));
+}
+function buildGcmAad(salt, iterations, hasSecretKey) {
+  return bytesOf(JSON.stringify({ v: 3, c: "AES-256-GCM", k: "PBKDF2-SHA256", i: iterations, s: salt, sk: !!hasSecretKey }));
+}
+async function deriveVaultKey(password, salt, iterations) { const raw = await derive(password, un64(salt, "Kasa tuzu"), iterations, 512); const aes = await crypto.subtle.importKey("raw", raw.slice(0, 32), { name: "AES-CBC" }, false, ["encrypt", "decrypt"]); const mac = await crypto.subtle.importKey("raw", raw.slice(32), { name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"]); keyParts = { version: 2, aes, mac }; raw.fill(0); }
+async function deriveV3VaultKey(password, salt, iterations, secretKey = "") {
+  const saltBytes = un64(salt, "Kasa tuzu");
+  const pwRaw = await derive(password, saltBytes, iterations, 256);
+  const pwKey = await hkdf256(pwRaw, saltBytes, "kasa-web-master-key-v3");
+  let finalKey = pwKey;
+  let hasSecretKey = false;
+  if (secretKey) {
+    const skBytes = decodeSecretKey(secretKey);
+    const skKey = await hkdf256(skBytes, saltBytes, "kasa-web-secret-key-v3");
+    finalKey = Uint8Array.from(pwKey, (b, i) => b ^ skKey[i]);
+    skBytes.fill(0); skKey.fill(0);
+    hasSecretKey = true;
+  }
+  const gcmKey = await crypto.subtle.importKey("raw", finalKey, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
+  pwRaw.fill(0); pwKey.fill(0); finalKey.fill(0);
+  keyParts = { version: 3, gcm: gcmKey, hasSecretKey, iterations, salt };
+}
 const MIN_V2_ITERATIONS = 310000;
 const MAX_V2_ITERATIONS = 2000000;
 function headerIterations(box) {
   if (box.Version === 1) return 310000;
   if (box.Version === 2 && Number.isInteger(box.KdfIterations) && box.KdfIterations >= MIN_V2_ITERATIONS && box.KdfIterations <= MAX_V2_ITERATIONS) return box.KdfIterations;
+  if (box.Version === 3 && box.Cipher === "AES-256-GCM" && box.Kdf === "PBKDF2-SHA256" && typeof box.HasSecretKey === "boolean" && Number.isInteger(box.KdfIterations) && box.KdfIterations >= MIN_V2_ITERATIONS && box.KdfIterations <= MAX_V2_ITERATIONS) return box.KdfIterations;
   throw new Error("Kasa biçimi desteklenmiyor.");
 }
 function inspectEnvelope(payload) {
   try {
     const box = JSON.parse(new TextDecoder().decode(un64(payload, "Şifreli kasa zarfı")));
     const iterations = headerIterations(box);
-    return { version: box.Version, kdfIterations: iterations, needsUpgrade: box.Version === 1 || iterations < ITERATIONS };
+    return {
+      version: box.Version,
+      cipher: box.Version === 3 ? box.Cipher : "AES-256-CBC+HMAC-SHA256",
+      kdfIterations: iterations,
+      hasSecretKey: box.Version === 3 ? !!box.HasSecretKey : false,
+      needsUpgrade: box.Version < 3 || iterations < ITERATIONS
+    };
   } catch {
     return null;
   }
 }
 function macData(version, iv, cipher) { const prefix = Uint8Array.of(version, 0, 0, 0); const out = new Uint8Array(prefix.length + iv.length + cipher.length); out.set(prefix); out.set(iv, prefix.length); out.set(cipher, prefix.length + iv.length); return out; }
-async function decryptWithKeyParts(payload, parts) {
+async function decryptWithKeyParts(payload, parts, salt = "") {
   const box = JSON.parse(new TextDecoder().decode(un64(payload, "Şifreli kasa zarfı")));
-  headerIterations(box);
+  const iterations = headerIterations(box);
+  if (box.Version === 3) {
+    if (!parts?.gcm) throw new Error("AES-256-GCM oturum anahtarı eksik.");
+    const iv = un64(box.IV, "Kasa IV değeri"), cipher = un64(box.Ciphertext, "Kasa şifreli içeriği");
+    const aad = buildGcmAad(salt || parts.salt, iterations, box.HasSecretKey);
+    let clear;
+    try {
+      clear = await crypto.subtle.decrypt({ name: "AES-GCM", iv, additionalData: aad }, parts.gcm, cipher);
+    } catch {
+      throw new Error(box.HasSecretKey ? "Ana parola veya Secret Key yanlış ya da kasa verisi değiştirilmiş." : "Ana parola yanlış veya kasa verisi değiştirilmiş.");
+    }
+    return normalizeVault(JSON.parse(new TextDecoder().decode(clear)));
+  }
   const iv = un64(box.IV, "Kasa IV değeri"), cipher = un64(box.Ciphertext, "Kasa şifreli içeriği"), mac = un64(box.MAC, "Kasa MAC değeri");
   const valid = await crypto.subtle.verify("HMAC", parts.mac, mac, macData(box.Version, iv, cipher));
   if (!valid) throw new Error("Ana parola yanlış veya kasa verisi değiştirilmiş.");
   const clear = await crypto.subtle.decrypt({ name: "AES-CBC", iv }, parts.aes, cipher);
   return normalizeVault(JSON.parse(new TextDecoder().decode(clear)));
 }
-async function verifyPayloadWithCurrentKeys(payload, expectedVault) {
-  const roundTrip = await decryptWithKeyParts(payload, keyParts);
+async function verifyPayloadWithCurrentKeys(payload, expectedVault, salt = "") {
+  const roundTrip = await decryptWithKeyParts(payload, keyParts, salt || keyParts?.salt || "");
   const expectedEntries = Array.isArray(expectedVault?.Entries) ? expectedVault.Entries : [];
   if (roundTrip.Entries.length !== expectedEntries.length) throw new Error("Şifreleme doğrulaması başarısız: kayıt sayısı eşleşmiyor.");
   if (JSON.stringify(roundTrip) !== JSON.stringify(normalizeVault(JSON.parse(JSON.stringify(expectedVault))))) {
@@ -57,7 +133,25 @@ async function verifyPayloadWithCurrentKeys(payload, expectedVault) {
   }
   return true;
 }
-async function decryptEnvelope(payload, password, salt) { const box = JSON.parse(new TextDecoder().decode(un64(payload, "Şifreli kasa zarfı"))); const iterations = headerIterations(box); await deriveVaultKey(password, salt, iterations); const data = await decryptWithKeyParts(payload, keyParts); if (iterations < ITERATIONS) await deriveVaultKey(password, salt, ITERATIONS); return data; }
+async function decryptEnvelope(payload, password, salt, secretKey = "") {
+  const box = JSON.parse(new TextDecoder().decode(un64(payload, "Şifreli kasa zarfı")));
+  const iterations = headerIterations(box);
+  if (box.Version === 3) {
+    if (box.HasSecretKey && !secretKey) {
+      const err = new Error("Bu kasa 128-bit Secret Key (2SKD) ile korunuyor.");
+      err.code = "SECRET_KEY_REQUIRED";
+      throw err;
+    }
+    await deriveV3VaultKey(password, salt, iterations, box.HasSecretKey ? secretKey : "");
+    const data = await decryptWithKeyParts(payload, keyParts, salt);
+    if (iterations < ITERATIONS) await deriveV3VaultKey(password, salt, ITERATIONS, box.HasSecretKey ? secretKey : "");
+    return data;
+  }
+  await deriveVaultKey(password, salt, iterations);
+  const data = await decryptWithKeyParts(payload, keyParts, salt);
+  if (iterations < ITERATIONS) await deriveVaultKey(password, salt, ITERATIONS);
+  return data;
+}
 const VALID_ENTRY_TYPES = new Set(["login", "card", "bank", "identity", "note", "api", "ssh", "license", "wifi"]);
 function normalizeVault(data) { if (Array.isArray(data)) data = { Entries: data, Groups: ["Kişisel", "Alışveriş", "Aile", "Sosyal medya"] }; if (!data || typeof data !== "object") throw new Error("Kasa içeriği okunamadı."); data.Entries = Array.isArray(data.Entries) ? data.Entries : []; data.Groups = Array.isArray(data.Groups) && data.Groups.length ? data.Groups : ["Kişisel", "Alışveriş", "Aile", "Sosyal medya"]; for (const entry of data.Entries) { entry.Id ||= crypto.randomUUID(); entry.Group ||= data.Groups[0]; entry.Type = VALID_ENTRY_TYPES.has(entry.Type) ? entry.Type : "login"; entry.Fields = entry.Fields && typeof entry.Fields === "object" && !Array.isArray(entry.Fields) ? entry.Fields : {}; entry.CustomFields = Array.isArray(entry.CustomFields) ? entry.CustomFields.filter(f => f && typeof f === "object" && typeof f.label === "string").map(f => ({ label: f.label.trim().slice(0, 80), value: typeof f.value === "string" ? f.value : "", secret: !!f.secret })) : []; entry.Totp = typeof entry.Totp === "string" ? entry.Totp.trim() : ""; entry.History = Array.isArray(entry.History) ? entry.History.filter(h => h && typeof h === "object").slice(0, 10) : []; entry.Favorite = !!entry.Favorite; entry.Archived = !!entry.Archived; entry.DeletedAt = typeof entry.DeletedAt === "string" && entry.DeletedAt ? entry.DeletedAt : null; entry.Tags = Array.isArray(entry.Tags) ? entry.Tags.filter(t => typeof t === "string" && t.trim()).map(t => t.trim()) : []; entry.CreatedAt = typeof entry.CreatedAt === "string" ? entry.CreatedAt : null; entry.UpdatedAt = typeof entry.UpdatedAt === "string" ? entry.UpdatedAt : null; entry.PasswordChangedAt = typeof entry.PasswordChangedAt === "string" ? entry.PasswordChangedAt : null; } return data; }
 function isLegacyPayload(payload) { const info = inspectEnvelope(payload); return !!info && info.needsUpgrade; }
@@ -66,17 +160,259 @@ async function archivePreMigrationCopy(userId, sourceSnapshot, info) {
   const tag = info ? `v${info.version}-${info.kdfIterations}` : "legacy";
   await putLocal(`pre-migration:${userId}:${tag}:${Date.now()}`, { ...sourceSnapshot, archivedAt: new Date().toISOString(), envelope: info });
 }
-async function upgradeLegacySnapshotIfNeeded(userId, sourceSnapshot, password) {
+async function upgradeLegacySnapshotIfNeeded(userId, sourceSnapshot, password, secretKey = "") {
   const info = inspectEnvelope(sourceSnapshot?.payload);
   if (!info || !info.needsUpgrade) return { snapshot: sourceSnapshot, upgraded: false };
   await archivePreMigrationCopy(userId, sourceSnapshot, info);
-  await deriveVaultKey(password, sourceSnapshot.salt, ITERATIONS);
-  const newPayload = await encryptVault(password, sourceSnapshot.salt);
-  await verifyPayloadWithCurrentKeys(newPayload, vault);
-  return { snapshot: { ...sourceSnapshot, payload: newPayload, pending: true }, upgraded: true };
+  const oldKeyParts = keyParts;
+  const useSecretKey = info.version === 3 && info.hasSecretKey ? secretKey : "";
+  try {
+    await deriveV3VaultKey(password, sourceSnapshot.salt, ITERATIONS, useSecretKey);
+    const newPayload = await encryptVault(password, sourceSnapshot.salt);
+    await verifyPayloadWithCurrentKeys(newPayload, vault, sourceSnapshot.salt);
+    return { snapshot: { ...sourceSnapshot, payload: newPayload, pending: true }, upgraded: true };
+  } catch (error) {
+    keyParts = oldKeyParts;
+    throw error;
+  }
 }
-async function encryptVault(password, salt) { const clear = bytesOf(JSON.stringify(vault)); const iv = randomBytes(16); const cipher = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-CBC", iv }, keyParts.aes, clear)); const mac = new Uint8Array(await crypto.subtle.sign("HMAC", keyParts.mac, macData(2, iv, cipher))); const box = { Version: 2, KdfIterations: ITERATIONS, IV: b64(iv), Ciphertext: b64(cipher), MAC: b64(mac) }; const encoded = b64(bytesOf(JSON.stringify(box))); clear.fill(0); return encoded; }
-function profileKey(id) { return "profile:" + id; } function vaultKey(id) { return "vault:" + id; }
+async function encryptVault(password, salt) {
+  if (!keyParts || keyParts.version !== 3 || keyParts.salt !== salt) {
+    await deriveV3VaultKey(password, salt, ITERATIONS, activeSecretKey || "");
+  }
+  const clear = bytesOf(JSON.stringify(vault));
+  const iv = randomBytes(12);
+  const aad = buildGcmAad(salt, keyParts.iterations, keyParts.hasSecretKey);
+  const cipher = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: aad }, keyParts.gcm, clear));
+  const box = {
+    Version: 3,
+    Cipher: "AES-256-GCM",
+    Kdf: "PBKDF2-SHA256",
+    KdfIterations: keyParts.iterations,
+    HasSecretKey: !!keyParts.hasSecretKey,
+    IV: b64(iv),
+    Ciphertext: b64(cipher)
+  };
+  const encoded = b64(bytesOf(JSON.stringify(box)));
+  clear.fill(0);
+  return encoded;
+}
+function profileKey(id) { return "profile:" + id; } function vaultKey(id) { return "vault:" + id; } function secretKeyStorageName(username) { return "secret-key:" + username; }
+function escapeHtml(text) { return String(text || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;"); }
+function finishSecretKeyPrompt(result) {
+  const resolver = secretKeyPromptResolver;
+  secretKeyPromptResolver = null;
+  const dialog = $("secretKeyPromptDialog");
+  if (dialog?.open) dialog.close();
+  if ($("promptSecretKeyInput")) $("promptSecretKeyInput").value = "";
+  if ($("secretKeyPromptMessage")) $("secretKeyPromptMessage").textContent = "";
+  if (resolver) resolver(result);
+}
+function promptSecretKey(initialError = "") {
+  if (secretKeyPromptResolver) finishSecretKeyPrompt(null);
+  return new Promise(resolve => {
+    secretKeyPromptResolver = resolve;
+    $("promptSecretKeyInput").value = "";
+    $("rememberSecretKey").checked = true;
+    $("secretKeyPromptMessage").textContent = initialError;
+    $("secretKeyPromptDialog").showModal();
+    $("promptSecretKeyInput").focus();
+  });
+}
+async function decryptVaultWithSecretKeyPrompt(username, payload, password, salt, options = {}) {
+  const info = inspectEnvelope(payload);
+  const needsSk = !!(info && info.version === 3 && info.hasSecretKey);
+  if (!needsSk) {
+    const data = await decryptEnvelope(payload, password, salt, "");
+    if (!options.keepActiveState) activeSecretKey = "";
+    return { vault: data, secretKey: "" };
+  }
+  const stored = options.preferredSecretKey || activeSecretKey || (await getLocal(secretKeyStorageName(username))) || "";
+  let lastError = "";
+  if (stored) {
+    try {
+      const normalized = formatSecretKey(decodeSecretKey(stored));
+      const data = await decryptEnvelope(payload, password, salt, normalized);
+      if (!options.keepActiveState) activeSecretKey = normalized;
+      return { vault: data, secretKey: normalized };
+    } catch (error) {
+      if (error.code !== "SECRET_KEY_REQUIRED") lastError = "Kayıtlı Secret Key ile kasa açılamadı. Güncel K3-... anahtarını gir.";
+    }
+  }
+  while (true) {
+    const input = await promptSecretKey(lastError);
+    if (!input) throw new Error("Secret Key girilmedi; kasa açılamadı.");
+    let normalized;
+    try {
+      normalized = formatSecretKey(decodeSecretKey(input.secretKey));
+    } catch (error) {
+      lastError = error.message;
+      continue;
+    }
+    try {
+      const data = await decryptEnvelope(payload, password, salt, normalized);
+      if (input.remember && !options.skipRemember) await putLocal(secretKeyStorageName(username), normalized);
+      if (!options.keepActiveState) activeSecretKey = normalized;
+      return { vault: data, secretKey: normalized };
+    } catch (error) {
+      lastError = error.message;
+    }
+  }
+}
+function buildEmergencyKitHtml(username, secretKey, createdDate) {
+  const safeUser = escapeHtml(username);
+  const safeKey = escapeHtml(secretKey);
+  const safeDate = escapeHtml(createdDate);
+  return `<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<title>Kasa Web — Acil Durum Kiti (${safeUser})</title>
+<style>
+  body{font-family:"Segoe UI",Arial,sans-serif;background:#f4f6f5;color:#1b2421;margin:0;padding:32px}
+  .card{max-width:720px;margin:0 auto;background:#fff;border:2px solid #2b6b62;border-radius:14px;padding:32px;box-shadow:0 8px 28px rgba(0,0,0,.08)}
+  .eyebrow{font-size:12px;letter-spacing:.12em;text-transform:uppercase;color:#2b6b62;font-weight:700;margin:0 0 6px}
+  h1{margin:0 0 8px;font-size:26px}
+  .meta{color:#4d5c57;font-size:13px;margin:0 0 24px}
+  .box{border:1.5px solid #cbd6d2;border-radius:10px;padding:16px 18px;margin-bottom:16px;background:#f9fbfa}
+  .label{font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:.08em;color:#4d5c57;margin-bottom:8px}
+  .secret{font:700 21px/1.4 Consolas,ui-monospace,monospace;letter-spacing:.06em;color:#0f3d37;word-break:break-all}
+  .blank{border-style:dashed;min-height:42px}
+  .notes{font-size:13px;line-height:1.55;color:#33423d;margin-top:20px;padding-top:16px;border-top:1px solid #d9e2df}
+  @media print{body{background:#fff;padding:0}.card{box-shadow:none;border-color:#111}}
+</style>
+</head>
+<body>
+<main class="card">
+  <p class="eyebrow">Kasa Web · 2SKD Kurtarma Kartı</p>
+  <h1>Acil Durum Kiti</h1>
+  <p class="meta">Hesap: <strong>${safeUser}</strong> · Tarih: <strong>${safeDate}</strong> · Biçim: <strong>Version 3 (AES-256-GCM + HKDF-SHA256)</strong></p>
+  <section class="box">
+    <div class="label">128-bit Secret Key (Sunucuda saklanmaz)</div>
+    <div class="secret">${safeKey}</div>
+  </section>
+  <section class="box blank">
+    <div class="label">Ana Parola (Güvenlik için boş bırakıldı — yalnızca kağıda elle yazın)</div>
+  </section>
+  <section class="notes">
+    <p><strong>Önemli:</strong> Yeni bir tarayıcıda kasanızı açmak için hem ana parolanız hem de yukarıdaki <strong>Secret Key</strong> gerekir. Sunucu bu anahtarı hiçbir zaman görmez ve kaybolursa kasanız kurtarılamaz.</p>
+    <p>Bu belgeyi yazdırıp güvenli bir fiziksel yerde saklayın veya çevrimdışı şifreli bir yedeğe alın.</p>
+  </section>
+</main>
+</body>
+</html>`;
+}
+function downloadEmergencyKitFile(secretKey) {
+  if (!user || !secretKey) return;
+  const date = new Date().toISOString().slice(0, 10);
+  const safeFileUser = user.username.replace(/[^a-zA-Z0-9_-]/g, "_") || "kasa";
+  const html = buildEmergencyKitHtml(user.username, secretKey, date);
+  const blob = new Blob([html], { type: "text/html;charset=utf-8" });
+  const url = URL.createObjectURL(blob), link = document.createElement("a");
+  link.href = url; link.download = `kasa-emergency-kit-${safeFileUser}-${date}.html`;
+  document.body.append(link); link.click(); link.remove(); URL.revokeObjectURL(url);
+  emergencyKitDownloaded = true;
+  syncEnableSecretKeyButton();
+  toast("Acil Durum Kiti indirildi.");
+}
+function syncEnableSecretKeyButton() {
+  if ($("enableSecretKey")) $("enableSecretKey").disabled = !(emergencyKitDownloaded && $("confirmEmergencyKit").checked);
+}
+function openSecretKeyManager() {
+  if (!snapshot) { toast("Önce kasanın yüklenmesini bekle."); return; }
+  const info = inspectEnvelope(snapshot.payload);
+  const enabled = !!(info && info.version === 3 && info.hasSecretKey);
+  $("secretKeyMessage").textContent = "";
+  $("confirmEmergencyKit").checked = false;
+  emergencyKitDownloaded = false;
+  if (enabled) {
+    pendingSecretKey = "";
+    $("secretKeyStatus").textContent = "Durum: Etkin (Version 3 · AES-256-GCM + 128-bit 2SKD). Yeni cihazlarda giriş için bu anahtar gerekir.";
+    $("secretKeyValue").textContent = activeSecretKey || "Kayıtlı anahtar bu oturumda bellekte bulunamadı.";
+    $("secretKeyBox").classList.toggle("hidden", !activeSecretKey);
+    $("secretKeyEnableControls").classList.add("hidden");
+    $("secretKeyActiveControls").classList.remove("hidden");
+    $("redownloadEmergencyKit").disabled = !activeSecretKey;
+  } else {
+    pendingSecretKey = generateSecretKey();
+    $("secretKeyStatus").textContent = "Durum: Kapalı (isteğe bağlı). Etkinleştirirsen kasan ana parolaya ek olarak aşağıdaki 128-bit Secret Key ile korunur.";
+    $("secretKeyValue").textContent = pendingSecretKey;
+    $("secretKeyBox").classList.remove("hidden");
+    $("secretKeyEnableControls").classList.remove("hidden");
+    $("secretKeyActiveControls").classList.add("hidden");
+    syncEnableSecretKeyButton();
+  }
+  $("secretKeyDialog").showModal();
+}
+async function enableSecretKeyProtection() {
+  if (!user || !snapshot || !masterPassword || !pendingSecretKey) return;
+  if (!emergencyKitDownloaded || !$("confirmEmergencyKit").checked) {
+    $("secretKeyMessage").textContent = "Önce Acil Durum Kitini indirip onay kutusunu işaretle.";
+    return;
+  }
+  if (!navigator.onLine) { $("secretKeyMessage").textContent = "Secret Key etkinleştirmek için internet bağlantısı gerekir."; return; }
+  if (syncing) { $("secretKeyMessage").textContent = "Kasa eşitleniyor; birkaç saniye sonra tekrar dene."; return; }
+  if (snapshot.pending) { $("secretKeyMessage").textContent = "Önce kasanın Turso ile eşitlenmesini bekle."; return; }
+  const oldSnapshot = snapshot, oldKeyParts = keyParts, oldSecretKey = activeSecretKey, nextKey = pendingSecretKey;
+  let newSalt = "", newPayload = "";
+  $("enableSecretKey").disabled = true; syncing = true;
+  $("secretKeyMessage").textContent = "Kasa 2SKD (Secret Key) ile yeniden şifreleniyor…";
+  try {
+    await archivePreMigrationCopy(user.id, oldSnapshot, inspectEnvelope(oldSnapshot.payload));
+    newSalt = b64(randomBytes(16));
+    await deriveV3VaultKey(masterPassword, newSalt, ITERATIONS, nextKey);
+    newPayload = await encryptVault(masterPassword, newSalt);
+    await verifyPayloadWithCurrentKeys(newPayload, vault, newSalt);
+    const write = await api("/api/vault", { method: "PUT", body: JSON.stringify({ salt: newSalt, payload: newPayload, expectedRevision: oldSnapshot.revision }) });
+    activeSecretKey = nextKey;
+    pendingSecretKey = "";
+    snapshot = { salt: newSalt, payload: newPayload, revision: write.current.revision, pending: false };
+    await putLocal(vaultKey(user.id), snapshot);
+    await putLocal(secretKeyStorageName(user.username), nextKey);
+    $("secretKeyDialog").close();
+    status("Secret Key etkin · revizyon " + snapshot.revision);
+    toast("128-bit Secret Key (2SKD) etkinleştirildi.");
+  } catch (error) {
+    keyParts = oldKeyParts;
+    activeSecretKey = oldSecretKey;
+    $("secretKeyMessage").textContent = error.message;
+  } finally {
+    syncing = false;
+    syncEnableSecretKeyButton();
+  }
+}
+async function disableSecretKeyProtection() {
+  if (!user || !snapshot || !masterPassword) return;
+  if (!confirm("Secret Key (2SKD) korumasını kapatıp kasayı yalnızca ana parola ile şifrelemek istiyor musun?")) return;
+  if (!navigator.onLine) { $("secretKeyMessage").textContent = "Secret Key kapatmak için internet bağlantısı gerekir."; return; }
+  if (syncing) { $("secretKeyMessage").textContent = "Kasa eşitleniyor; birkaç saniye sonra tekrar dene."; return; }
+  if (snapshot.pending) { $("secretKeyMessage").textContent = "Önce kasanın Turso ile eşitlenmesini bekle."; return; }
+  const oldSnapshot = snapshot, oldKeyParts = keyParts, oldSecretKey = activeSecretKey;
+  $("disableSecretKey").disabled = true; syncing = true;
+  $("secretKeyMessage").textContent = "Kasa yalnızca ana parola ile yeniden şifreleniyor…";
+  try {
+    await archivePreMigrationCopy(user.id, oldSnapshot, inspectEnvelope(oldSnapshot.payload));
+    const newSalt = b64(randomBytes(16));
+    await deriveV3VaultKey(masterPassword, newSalt, ITERATIONS, "");
+    const newPayload = await encryptVault(masterPassword, newSalt);
+    await verifyPayloadWithCurrentKeys(newPayload, vault, newSalt);
+    const write = await api("/api/vault", { method: "PUT", body: JSON.stringify({ salt: newSalt, payload: newPayload, expectedRevision: oldSnapshot.revision }) });
+    activeSecretKey = "";
+    snapshot = { salt: newSalt, payload: newPayload, revision: write.current.revision, pending: false };
+    await putLocal(vaultKey(user.id), snapshot);
+    await deleteLocal(secretKeyStorageName(user.username));
+    $("secretKeyDialog").close();
+    status("Secret Key kapatıldı · revizyon " + snapshot.revision);
+    toast("Secret Key kapatıldı; kasa yalnızca ana parolayla korunuyor.");
+  } catch (error) {
+    keyParts = oldKeyParts;
+    activeSecretKey = oldSecretKey;
+    $("secretKeyMessage").textContent = error.message;
+  } finally {
+    syncing = false;
+    $("disableSecretKey").disabled = false;
+  }
+}
 function status(text, kind = "") { $("syncStatus").textContent = text; $("syncInfo").textContent = "● " + text; $("syncInfo").className = "sync-info " + kind; }
 function message(text, isError = true) { const el = $("loginMessage"); el.textContent = text; el.className = "message" + (isError ? " error" : ""); }
 function toast(text) { const el = $("toast"); el.textContent = text; el.classList.add("show"); clearTimeout(toastTimer); toastTimer = setTimeout(() => el.classList.remove("show"), 2400); }
@@ -94,7 +430,7 @@ function startSessionKeepAlive() {
 }
 function showApp() { $("loginView").classList.add("hidden"); $("appView").classList.remove("hidden"); $("accountName").textContent = user.username; renderCategories(); renderGroups(); renderEntries(); resetIdleLock(); startSessionKeepAlive(); setTimeout(showConflictPrompt, 0); }
 async function showConflictPrompt() { if (!user) return; const remote = await getLocal("conflict:" + user.id); if (remote && !$("conflictDialog").open) $("conflictDialog").showModal(); }
-async function resolveConflict(useLocal) { const key = "conflict:" + user.id, remote = await getLocal(key); if (!remote || !snapshot) { $("conflictDialog").close(); return; } const local = snapshot; if (useLocal) { await putLocal("conflict-remote:" + user.id + ":" + remote.revision, remote); snapshot = { ...local, revision: remote.revision, pending: true, forcePush: true }; await putLocal(vaultKey(user.id), snapshot); await deleteLocal(key); $("conflictDialog").close(); status("Bu cihazdaki kopya seçildi · eşitleme bekliyor", "pending"); if (navigator.onLine) await syncNow(); } else { await putLocal("conflict-local:" + user.id + ":" + Date.now(), local); vault = await decryptEnvelope(remote.payload, masterPassword, remote.salt); snapshot = { salt: remote.salt, payload: remote.payload, revision: remote.revision, pending: false }; await putLocal(vaultKey(user.id), snapshot); await deleteLocal(key); $("conflictDialog").close(); renderGroups(); renderEntries(); showDetails(null); status("Turso kopyası seçildi · revizyon " + remote.revision); } }
+async function resolveConflict(useLocal) { const key = "conflict:" + user.id, remote = await getLocal(key); if (!remote || !snapshot) { $("conflictDialog").close(); return; } const local = snapshot; if (useLocal) { await putLocal("conflict-remote:" + user.id + ":" + remote.revision, remote); snapshot = { ...local, revision: remote.revision, pending: true, forcePush: true }; await putLocal(vaultKey(user.id), snapshot); await deleteLocal(key); $("conflictDialog").close(); status("Bu cihazdaki kopya seçildi · eşitleme bekliyor", "pending"); if (navigator.onLine) await syncNow(); } else { await putLocal("conflict-local:" + user.id + ":" + Date.now(), local); const opened = await decryptVaultWithSecretKeyPrompt(user.username, remote.payload, masterPassword, remote.salt); vault = opened.vault; snapshot = { salt: remote.salt, payload: remote.payload, revision: remote.revision, pending: false }; const upgraded = await upgradeLegacySnapshotIfNeeded(user.id, snapshot, masterPassword, opened.secretKey); if (upgraded.upgraded) snapshot = upgraded.snapshot; await putLocal(vaultKey(user.id), snapshot); await deleteLocal(key); $("conflictDialog").close(); renderGroups(); renderEntries(); showDetails(null); status(snapshot.pending ? "Eski kasa biçimi yükseltiliyor" : "Turso kopyası seçildi · revizyon " + remote.revision); if (snapshot.pending && navigator.onLine) await syncNow(); } }
 async function beginPairing() { const username = $("loginUser").value; if (!username) return; try { const device = await getOrCreateDeviceKey(username); const pairing = await api("/api/device/pair", { method: "POST", body: JSON.stringify({ username, deviceId: device.deviceId, publicKey: device.publicKey, deviceName: $("pairDeviceName").value.trim() || "Yeni tarayıcı" }) }); pairingRequest = { username, requestId: pairing.requestId, expiresAt: pairing.expiresAt }; $("pairingCode").textContent = pairing.code; $("pairingCodeBox").classList.remove("hidden"); $("pairingStatus").textContent = "Kodu onaylı cihazdaki Cihazlar ekranına gir. 10 dakika içinde onay bekleniyor…"; clearTimeout(pairingTimer); pollPairingStatus(); } catch (error) { $("pairingStatus").textContent = error.message; } }
 async function pollPairingStatus() { if (!pairingRequest) return; try { const state = await api("/api/device/pairing-status", { method: "POST", body: JSON.stringify({ username: pairingRequest.username, requestId: pairingRequest.requestId }) }); if (state.approved) { $("pairingStatus").textContent = "Cihaz onaylandı. Şimdi giriş ekranında ana parolanla oturum aç."; pairingRequest = null; return; } if (state.expired || Date.now() > pairingRequest.expiresAt) { $("pairingStatus").textContent = "Kodun süresi doldu. Yeni kod oluştur."; pairingRequest = null; return; } } catch (error) { $("pairingStatus").textContent = "Onay durumu alınamadı; bağlantı yeniden denenecek."; } pairingTimer = setTimeout(pollPairingStatus, 3000); }
 async function registerFirstDevice(event) { event.preventDefault(); const username = $("loginUser").value, password = $("loginPassword").value, setupCode = $("deviceSetupCode").value; if (!password) { $("firstDeviceMessage").textContent = "Önce ana parolanı giriş ekranına yaz."; return; } const submit = $("firstDeviceForm").querySelector("button[type=submit]"); submit.disabled = true; $("firstDeviceMessage").textContent = "İlk cihaz kaydediliyor…"; try { const device = await getOrCreateDeviceKey(username), proof = await signedDeviceChallenge(username, device, "bootstrap"); await api("/api/device/bootstrap", { method: "POST", body: JSON.stringify({ username, password, setupCode, deviceId: device.deviceId, publicKey: device.publicKey, deviceName: $("firstDeviceName").value.trim() || "İlk tarayıcı", challengeId: proof.challengeId, signature: proof.signature }) }); $("deviceSetupCode").value = ""; $("firstDeviceDialog").close(); await onlineLogin(username, password); $("loginPassword").value = ""; } catch (error) { $("firstDeviceMessage").textContent = error.message; } finally { submit.disabled = false; } }
@@ -112,18 +448,32 @@ async function exportEncryptedVault() {
 }
 async function importEncryptedVault(file) {
   if (!file) return;
+  const oldKeyParts = keyParts, oldSecretKey = activeSecretKey;
   try {
     const data = JSON.parse(await file.text());
     if (data.format !== "kasa-encrypted-export-v1" || typeof data.salt !== "string" || typeof data.payload !== "string") throw new Error("Bu dosya desteklenen şifreli kasa yedeği değil.");
-    await decryptEnvelope(data.payload, masterPassword, data.salt);
-    if (!confirm("Bu şifreli yedeği bu cihazın aktif yerel kopyası yap? Turso ile çakışma varsa seçim ekranı açılır.")) return;
+    const opened = await decryptVaultWithSecretKeyPrompt(user.username, data.payload, masterPassword, data.salt, { keepActiveState: true, skipRemember: true });
+    if (!confirm("Bu şifreli yedeği bu cihazın aktif yerel kopyası yap? Turso ile çakışma varsa seçim ekranı açılır.")) {
+      keyParts = oldKeyParts;
+      activeSecretKey = oldSecretKey;
+      return;
+    }
     await putLocal("conflict-import:" + user.id + ":" + Date.now(), snapshot);
-    await putLocal(vaultKey(user.id), { salt: data.salt, payload: data.payload, revision: Number.isSafeInteger(data.revision) ? data.revision : 0, pending: true });
-    snapshot = { salt: data.salt, payload: data.payload, revision: Number.isSafeInteger(data.revision) ? data.revision : 0, pending: true };
-    vault = await decryptEnvelope(data.payload, masterPassword, data.salt);
+    activeSecretKey = opened.secretKey;
+    if (opened.secretKey) await putLocal(secretKeyStorageName(user.username), opened.secretKey);
+    else await deleteLocal(secretKeyStorageName(user.username));
+    const importedSnapshot = { salt: data.salt, payload: data.payload, revision: Number.isSafeInteger(data.revision) ? data.revision : 0, pending: true };
+    vault = opened.vault;
+    const upgraded = await upgradeLegacySnapshotIfNeeded(user.id, importedSnapshot, masterPassword, opened.secretKey);
+    snapshot = upgraded.upgraded ? upgraded.snapshot : importedSnapshot;
+    await putLocal(vaultKey(user.id), snapshot);
     renderGroups(); renderEntries(); showDetails(null); status("Şifreli yedek içe aktarıldı · eşitleme bekliyor", "pending");
     if (navigator.onLine) await syncNow();
-  } catch (error) { toast(error.message); }
+  } catch (error) {
+    keyParts = oldKeyParts;
+    activeSecretKey = oldSecretKey;
+    toast(error.message);
+  }
 }
 async function openVaultHistory() {
   try {
@@ -143,16 +493,27 @@ async function openVaultHistory() {
 }
 async function restoreVaultHistory(revision) {
   if (!confirm("Bu sürüm, mevcut kasa sürümünden daha eski olabilir. Mevcut kasa önce sürüm geçmişine saklanır. Bu sürümü geri almak istiyor musun?")) return;
+  const oldKeyParts = keyParts, oldSecretKey = activeSecretKey;
   try {
     const result = await api("/api/vault/history/snapshot", { method: "POST", body: JSON.stringify({ revision }) });
-    await decryptEnvelope(result.vault.payload, masterPassword, result.vault.salt);
+    const preview = await decryptVaultWithSecretKeyPrompt(user.username, result.vault.payload, masterPassword, result.vault.salt, { keepActiveState: true });
     const restore = await api("/api/vault/history/restore", { method: "POST", body: JSON.stringify({ revision, expectedRevision: snapshot.revision }) });
+    activeSecretKey = preview.secretKey;
+    if (preview.secretKey) await putLocal(secretKeyStorageName(user.username), preview.secretKey);
+    else await deleteLocal(secretKeyStorageName(user.username));
     snapshot = { salt: restore.vault.salt, payload: restore.vault.payload, revision: restore.vault.revision, pending: false };
+    vault = (await decryptEnvelope(snapshot.payload, masterPassword, snapshot.salt, preview.secretKey));
+    const upgraded = await upgradeLegacySnapshotIfNeeded(user.id, snapshot, masterPassword, preview.secretKey);
+    if (upgraded.upgraded) snapshot = upgraded.snapshot;
     await putLocal(vaultKey(user.id), snapshot);
-    vault = await decryptEnvelope(snapshot.payload, masterPassword, snapshot.salt);
     renderGroups(); renderEntries(); showDetails(null); $("historyDialog").close();
-    status("Sürüm " + revision + " geri alındı · revizyon " + snapshot.revision);
-  } catch (error) { toast(error.message); }
+    status(snapshot.pending ? "Eski kasa biçimi yükseltiliyor" : "Sürüm " + revision + " geri alındı · revizyon " + snapshot.revision);
+    if (snapshot.pending && navigator.onLine) setTimeout(syncNow, 100);
+  } catch (error) {
+    keyParts = oldKeyParts;
+    activeSecretKey = oldSecretKey;
+    toast(error.message);
+  }
 }
 async function recoverAccount(event) {
   event.preventDefault();
@@ -165,19 +526,19 @@ async function recoverAccount(event) {
 }
 async function approvePairingCode() { const code = $("devicePairCode").value.trim(), password = $("deviceAdminPassword").value; if (!password) { $("deviceAdminMessage").textContent = "Onaylamak için ana parolanı gir."; return; } try { const result = await api("/api/device/approve", { method: "POST", body: JSON.stringify({ code, password }) }); $("deviceAdminMessage").textContent = result.deviceName + " onaylandı."; $("devicePairCode").value = ""; $("deviceAdminPassword").value = ""; await renderDeviceList(); } catch (error) { $("deviceAdminMessage").textContent = error.message; } }
 async function revokeApprovedDevice(deviceId, deviceName) { if (!confirm(`${deviceName} cihazının erişimi kaldırılsın mı?`)) return; const password = $("deviceAdminPassword").value; if (!password) { $("deviceAdminMessage").textContent = "İzin kaldırmak için ana parolanı gir."; return; } try { await api("/api/device/revoke", { method: "POST", body: JSON.stringify({ deviceId, password }) }); $("deviceAdminPassword").value = ""; $("deviceAdminMessage").textContent = "Cihaz izni kaldırıldı."; await renderDeviceList(); } catch (error) { $("deviceAdminMessage").textContent = error.message; } }
-function closeApp() { clearTimeout(idleTimer); clearInterval(keepAliveTimer); keepAliveTimer = null; clearTimeout(pairingTimer); pairingRequest = null; clearTimeout(clipboardTimer); clipboardNonce += 1; if (totpTimer) { clearInterval(totpTimer); totpTimer = null; } largeTypeSecret = ""; $("largeTypeValue").replaceChildren(); $("pairingCode").textContent = ""; $("pairingCodeBox").classList.add("hidden"); $("deviceAdminPassword").value = ""; $("deviceSetupCode").value = ""; if (window.kasaSyncTimer) clearInterval(window.kasaSyncTimer); for (const id of ["editorDialog", "generatorDialog", "largeTypeDialog", "entryHistoryDialog", "sessionsDialog", "conflictDialog", "devicesDialog", "passwordChangeDialog", "recoveryDialog", "historyDialog"]) if ($(id).open) $(id).close(); $("passwordChangeForm").reset(); $("recoveryForm").reset(); $("entryForm").reset(); $("password").type = "password"; $("toggleEditorPassword").textContent = "Göster"; $("editorStrength").classList.add("hidden"); $("generatedPassword").value = ""; $("searchInput").value = ""; $("clearSearch").classList.add("hidden"); $("emptyTrash").classList.add("hidden"); $("watchtowerBadge").classList.add("hidden"); $("sortSelect").value = "favorites"; $("accountName").textContent = ""; $("syncStatus").textContent = "Kilitli"; $("entries").replaceChildren(); $("groupList").replaceChildren(); $("categoryList").replaceChildren(); $("sessionList").replaceChildren(); $("auditList").replaceChildren(); $("entryHistoryList").replaceChildren(); const details = $("details"), empty = document.createElement("div"); empty.className = "empty-details"; empty.textContent = "Bir kayıt seç veya yeni kayıt oluştur."; details.replaceChildren(empty); user = null; keyParts = null; snapshot = null; currentId = null; currentView = "all"; currentGroup = ""; currentCategory = ""; currentSort = "favorites"; masterPassword = ""; vault = { Entries: [], Groups: ["Kişisel"] }; $("appView").classList.add("hidden"); $("loginView").classList.remove("hidden"); $("loginPassword").value = ""; $("loginPassword").focus(); }
-async function localOfflineLogin(username, password) { const cachedUser = await getLocal("user:" + username); if (!cachedUser) throw new Error("Bu cihazda çevrimdışı kasa bulunmuyor. İlk bağlantı için internet gerekir."); const offlineIterations = Number.isInteger(cachedUser.authIterations) && cachedUser.authIterations >= MIN_V2_ITERATIONS ? cachedUser.authIterations : ITERATIONS; const verifier = await derive(password, un64(cachedUser.authSalt, "Yerel parola doğrulama tuzu"), offlineIterations, 256); if (b64(verifier) !== cachedUser.authVerifier) throw new Error("Kullanıcı adı veya parola hatalı."); user = { username, id: cachedUser.userId }; masterPassword = password; const saved = await getLocal(vaultKey(user.id)); if (!saved) throw new Error("Bu cihazda açılabilecek kasa bulunmuyor."); snapshot = saved; vault = await decryptEnvelope(saved.payload, password, saved.salt); const upgraded = await upgradeLegacySnapshotIfNeeded(user.id, saved, password); if (upgraded.upgraded) { snapshot = upgraded.snapshot; await putLocal(vaultKey(user.id), snapshot); } showApp(); status(snapshot.pending ? "Çevrimdışı · eşitleme bekliyor" : "Çevrimdışı · yerel kasa", "pending"); startSyncLoop(); }
+function closeApp() { clearTimeout(idleTimer); clearInterval(keepAliveTimer); keepAliveTimer = null; clearTimeout(pairingTimer); pairingRequest = null; clearTimeout(clipboardTimer); clipboardNonce += 1; if (totpTimer) { clearInterval(totpTimer); totpTimer = null; } if (secretKeyPromptResolver) finishSecretKeyPrompt(null); largeTypeSecret = ""; activeSecretKey = ""; pendingSecretKey = ""; emergencyKitDownloaded = false; $("largeTypeValue").replaceChildren(); $("secretKeyValue").textContent = ""; $("promptSecretKeyInput").value = ""; $("secretKeyMessage").textContent = ""; $("secretKeyPromptMessage").textContent = ""; $("pairingCode").textContent = ""; $("pairingCodeBox").classList.add("hidden"); $("deviceAdminPassword").value = ""; $("deviceSetupCode").value = ""; if (window.kasaSyncTimer) clearInterval(window.kasaSyncTimer); for (const id of ["editorDialog", "generatorDialog", "largeTypeDialog", "entryHistoryDialog", "sessionsDialog", "conflictDialog", "devicesDialog", "passwordChangeDialog", "recoveryDialog", "historyDialog", "secretKeyDialog", "secretKeyPromptDialog"]) if ($(id).open) $(id).close(); $("passwordChangeForm").reset(); $("recoveryForm").reset(); $("entryForm").reset(); $("password").type = "password"; $("toggleEditorPassword").textContent = "Göster"; $("editorStrength").classList.add("hidden"); $("generatedPassword").value = ""; $("searchInput").value = ""; $("clearSearch").classList.add("hidden"); $("emptyTrash").classList.add("hidden"); $("watchtowerBadge").classList.add("hidden"); $("sortSelect").value = "favorites"; $("accountName").textContent = ""; $("syncStatus").textContent = "Kilitli"; $("entries").replaceChildren(); $("groupList").replaceChildren(); $("categoryList").replaceChildren(); $("sessionList").replaceChildren(); $("auditList").replaceChildren(); $("entryHistoryList").replaceChildren(); const details = $("details"), empty = document.createElement("div"); empty.className = "empty-details"; empty.textContent = "Bir kayıt seç veya yeni kayıt oluştur."; details.replaceChildren(empty); user = null; keyParts = null; snapshot = null; currentId = null; currentView = "all"; currentGroup = ""; currentCategory = ""; currentSort = "favorites"; masterPassword = ""; vault = { Entries: [], Groups: ["Kişisel"] }; $("appView").classList.add("hidden"); $("loginView").classList.remove("hidden"); $("loginPassword").value = ""; $("loginPassword").focus(); }
+async function localOfflineLogin(username, password) { const cachedUser = await getLocal("user:" + username); if (!cachedUser) throw new Error("Bu cihazda çevrimdışı kasa bulunmuyor. İlk bağlantı için internet gerekir."); const offlineIterations = Number.isInteger(cachedUser.authIterations) && cachedUser.authIterations >= MIN_V2_ITERATIONS ? cachedUser.authIterations : ITERATIONS; const verifier = await derive(password, un64(cachedUser.authSalt, "Yerel parola doğrulama tuzu"), offlineIterations, 256); if (b64(verifier) !== cachedUser.authVerifier) throw new Error("Kullanıcı adı veya parola hatalı."); user = { username, id: cachedUser.userId }; masterPassword = password; const saved = await getLocal(vaultKey(user.id)); if (!saved) throw new Error("Bu cihazda açılabilecek kasa bulunmuyor."); snapshot = saved; const opened = await decryptVaultWithSecretKeyPrompt(username, saved.payload, password, saved.salt); vault = opened.vault; const upgraded = await upgradeLegacySnapshotIfNeeded(user.id, saved, password, opened.secretKey); if (upgraded.upgraded) { snapshot = upgraded.snapshot; await putLocal(vaultKey(user.id), snapshot); } showApp(); status(snapshot.pending ? "Çevrimdışı · eşitleme bekliyor" : "Çevrimdışı · yerel kasa", "pending"); startSyncLoop(); }
 async function cacheOfflineVerifier(password) { const profileSalt = randomBytes(16); const authVerifier = await derive(password, profileSalt, ITERATIONS, 256); await putLocal("user:" + user.username, { userId: user.id, authSalt: b64(profileSalt), authVerifier: b64(authVerifier), authIterations: ITERATIONS }); }
 async function onlineLogin(username, password) { const device = await getLocal(deviceKeyName(username)); if (!device?.privateKey) { const e = new Error("Bu tarayıcı henüz cihaz olarak onaylanmadı."); e.code = "DEVICE_UNAPPROVED"; throw e; } const proof = await signedDeviceChallenge(username, device, "login"); const result = await api("/api/login", { method: "POST", body: JSON.stringify({ username, password, deviceId: device.deviceId, challengeId: proof.challengeId, signature: proof.signature }) }); user = { username: result.username, id: result.userId }; masterPassword = password; await cacheOfflineVerifier(password); const local = await getLocal(vaultKey(user.id)); let remote;
-  try { remote = (await api("/api/vault")).vault; } catch (err) { if (local) { snapshot = local; vault = await decryptEnvelope(local.payload, password, local.salt); showApp(); status("Turso erişilemiyor · yerel veri korundu", "pending"); startSyncLoop(); return; } throw err; }
+  try { remote = (await api("/api/vault")).vault; } catch (err) { if (local) { snapshot = local; const opened = await decryptVaultWithSecretKeyPrompt(username, local.payload, password, local.salt); vault = opened.vault; showApp(); status("Turso erişilemiyor · yerel veri korundu", "pending"); startSyncLoop(); return; } throw err; }
   if (remote && local && local.pending) {
-    snapshot = local; vault = await decryptEnvelope(local.payload, password, local.salt); const upgraded = await upgradeLegacySnapshotIfNeeded(user.id, local, password); if (upgraded.upgraded) { snapshot = upgraded.snapshot; await putLocal(vaultKey(user.id), snapshot); } showApp();
+    snapshot = local; const opened = await decryptVaultWithSecretKeyPrompt(username, local.payload, password, local.salt); vault = opened.vault; const upgraded = await upgradeLegacySnapshotIfNeeded(user.id, local, password, opened.secretKey); if (upgraded.upgraded) { snapshot = upgraded.snapshot; await putLocal(vaultKey(user.id), snapshot); } showApp();
     if (!remote) await syncNow();
     else if (remote.revision === local.revision && remote.salt === local.salt && remote.payload === local.payload) { snapshot.pending = false; await putLocal(vaultKey(user.id), snapshot); status("Turso ile eşitlendi · revizyon " + remote.revision); }
     else if (remote.revision === local.revision) await syncNow();
     else { await putLocal("conflict:" + user.id, remote); status("Eşitleme çakışması · iki kopya korundu", "conflict"); toast("Bulut ve yerel kasa farklı. İkisi de korundu."); }
-  } else if (remote) { snapshot = { salt: remote.salt, payload: remote.payload, revision: remote.revision, pending: false }; vault = await decryptEnvelope(remote.payload, password, remote.salt); const upgraded = await upgradeLegacySnapshotIfNeeded(user.id, snapshot, password); if (upgraded.upgraded) snapshot = upgraded.snapshot; await putLocal(vaultKey(user.id), snapshot); showApp(); if (snapshot.pending) await syncNow(); else status("Turso doğrulandı · revizyon " + remote.revision); }
-  else { if (local) await putLocal("unimported-vault:" + user.id + ":" + crypto.randomUUID(), local); vault = { Entries: [], Groups: ["Kişisel", "Alışveriş", "Aile", "Sosyal medya"] }; const salt = b64(randomBytes(16)); await deriveVaultKey(password, salt, ITERATIONS); const payload = await encryptVault(password, salt); await verifyPayloadWithCurrentKeys(payload, vault); snapshot = { salt, payload, revision: 0, pending: true }; await putLocal(vaultKey(user.id), snapshot); showApp(); if (local) toast("Önceki yerel kasa aktarılmadı; şifreli kopyası bu tarayıcıda saklandı."); await syncNow(); }
+  } else if (remote) { snapshot = { salt: remote.salt, payload: remote.payload, revision: remote.revision, pending: false }; const opened = await decryptVaultWithSecretKeyPrompt(username, remote.payload, password, remote.salt); vault = opened.vault; const upgraded = await upgradeLegacySnapshotIfNeeded(user.id, snapshot, password, opened.secretKey); if (upgraded.upgraded) snapshot = upgraded.snapshot; await putLocal(vaultKey(user.id), snapshot); showApp(); if (snapshot.pending) await syncNow(); else status("Turso doğrulandı · revizyon " + remote.revision); }
+  else { if (local) await putLocal("unimported-vault:" + user.id + ":" + crypto.randomUUID(), local); activeSecretKey = ""; vault = { Entries: [], Groups: ["Kişisel", "Alışveriş", "Aile", "Sosyal medya"] }; const salt = b64(randomBytes(16)); await deriveV3VaultKey(password, salt, ITERATIONS, ""); const payload = await encryptVault(password, salt); await verifyPayloadWithCurrentKeys(payload, vault, salt); snapshot = { salt, payload, revision: 0, pending: true }; await putLocal(vaultKey(user.id), snapshot); showApp(); if (local) toast("Önceki yerel kasa aktarılmadı; şifreli kopyası bu tarayıcıda saklandı."); await syncNow(); }
   startSyncLoop();
 }
 async function applyPasswordChangeLocally(password, salt, payload, revision) {
@@ -198,14 +559,19 @@ async function changeMasterPassword(event) {
   if (snapshot.pending) { $("passwordChangeMessage").textContent = "Önce kasanın Turso ile eşitlenmesini bekle."; return; }
   if (newPassword !== confirmation) { $("passwordChangeMessage").textContent = "Yeni parolalar eşleşmiyor."; return; }
   if (newPassword.length < 12) { $("passwordChangeMessage").textContent = "Yeni parola en az 12 karakter olmalı."; return; }
-  const oldPassword = masterPassword, oldSnapshot = snapshot;
+  const oldPassword = masterPassword, oldSnapshot = snapshot, oldInfo = inspectEnvelope(oldSnapshot.payload);
+  const keepSecretKey = oldInfo?.version === 3 && oldInfo?.hasSecretKey ? activeSecretKey : "";
+  if (oldInfo?.version === 3 && oldInfo?.hasSecretKey && !keepSecretKey) {
+    $("passwordChangeMessage").textContent = "Secret Key bellekte bulunamadı; parola değiştirmeden önce yeniden giriş yap.";
+    return;
+  }
   let newSalt = "", newPayload = "", committed = false, recoveryError = null, localError = null;
   button.disabled = true; syncing = true; $("passwordChangeMessage").textContent = "Kasa yeni parolayla şifreleniyor…";
   try {
     newSalt = b64(randomBytes(16));
-    await deriveVaultKey(newPassword, newSalt, ITERATIONS);
+    await deriveV3VaultKey(newPassword, newSalt, ITERATIONS, keepSecretKey);
     newPayload = await encryptVault(newPassword, newSalt);
-    await verifyPayloadWithCurrentKeys(newPayload, vault);
+    await verifyPayloadWithCurrentKeys(newPayload, vault, newSalt);
     const result = await api("/api/password/change", { method: "POST", body: JSON.stringify({ currentPassword, newPassword, salt: newSalt, payload: newPayload, expectedRevision: oldSnapshot.revision }) });
     committed = true;
     localError = await applyPasswordChangeLocally(newPassword, newSalt, newPayload, result.revision);
@@ -220,7 +586,10 @@ async function changeMasterPassword(event) {
       } catch (verificationError) { recoveryError = verificationError; }
     }
     if (!committed) {
-      try { await deriveVaultKey(oldPassword, oldSnapshot.salt, ITERATIONS); }
+      try {
+        if (oldInfo?.version === 3) await deriveV3VaultKey(oldPassword, oldSnapshot.salt, oldInfo.kdfIterations || ITERATIONS, keepSecretKey);
+        else await deriveVaultKey(oldPassword, oldSnapshot.salt, oldInfo?.kdfIterations || ITERATIONS);
+      }
       catch (restoreError) { const text = "Parola değişikliği tamamlanamadı ve mevcut oturum anahtarı geri yüklenemedi: " + restoreError.message; logout(); message(text); return; }
       $("passwordChangeMessage").textContent = recoveryError ? "Parola değişikliğinin sunucuda tamamlanıp tamamlanmadığı doğrulanamadı. Oturumu kapatma; bağlantıdan sonra yeni parolayla giriş yapmayı dene. Ayrıntı: " + error.message + " / " + recoveryError.message : error.message;
     }
@@ -235,7 +604,7 @@ async function changeMasterPassword(event) {
   }
 }
 async function doLogin(event) { event.preventDefault(); const name = $("loginUser").value, password = $("loginPassword").value; if (!password) return; const device = await getLocal(deviceKeyName(name)); if (!device?.privateKey) { message("Bu tarayıcı onaylı değil. Yeni cihazı eşleştir veya ilk cihaz kurulumunu yap."); return; } $("loginForm").querySelector("button[type=submit]").disabled = true; message("Cihaz doğrulanıyor…", false); try { await onlineLogin(name, password); $("loginPassword").value = ""; } catch (e) { if (e.status === 401 || e.status === 429 || e.code === "DEVICE_UNAPPROVED") { message(e.message); } else { try { await localOfflineLogin(name, password); $("loginPassword").value = ""; } catch (offlineError) { message(navigator.onLine ? e.message : offlineError.message); } } } finally { $("loginForm").querySelector("button[type=submit]").disabled = false; } }
-async function persistVault() { if (!masterPassword) throw new Error("Oturum anahtarı yok; yeniden giriş yap."); const payload = await encryptVault(masterPassword, snapshot.salt); await verifyPayloadWithCurrentKeys(payload, vault); snapshot = { salt: snapshot.salt, payload, revision: snapshot.revision, pending: true }; await putLocal(vaultKey(user.id), snapshot); status("Yerel kayıt kaydedildi · eşitleme bekliyor", "pending"); renderEntries(); if (navigator.onLine) await syncNow(); }
+async function persistVault() { if (!masterPassword) throw new Error("Oturum anahtarı yok; yeniden giriş yap."); const payload = await encryptVault(masterPassword, snapshot.salt); await verifyPayloadWithCurrentKeys(payload, vault, snapshot.salt); snapshot = { salt: snapshot.salt, payload, revision: snapshot.revision, pending: true }; await putLocal(vaultKey(user.id), snapshot); status("Yerel kayıt kaydedildi · eşitleme bekliyor", "pending"); renderEntries(); if (navigator.onLine) await syncNow(); }
 async function syncNow() { if (!user || !snapshot || syncing || !navigator.onLine) return; syncing = true; try { const result = await api("/api/vault"); if (result.userId !== user.id) { logout(); message("Sunucu oturumu bu hesapla uyuşmuyor. Yeniden giriş yap."); return; } const remote = result.vault;
     if (!remote) { const write = await api("/api/vault", { method: "PUT", body: JSON.stringify({ salt: snapshot.salt, payload: snapshot.payload, expectedRevision: 0 }) }); snapshot = { ...snapshot, revision: write.current.revision, pending: false }; await putLocal(vaultKey(user.id), snapshot); status("Turso doğrulandı · revizyon " + snapshot.revision); return; }
     if (snapshot.pending) {
@@ -244,7 +613,7 @@ async function syncNow() { if (!user || !snapshot || syncing || !navigator.onLin
       if (remote.revision !== snapshot.revision || remote.salt !== snapshot.salt || remote.payload !== snapshot.payload) { await putLocal("conflict:" + user.id, remote); status("Eşitleme çakışması · yerel veri korundu", "conflict"); toast("Bulut kopyası çakışma kaydı olarak saklandı."); setTimeout(showConflictPrompt, 0); return; }
       const pushed = await api("/api/vault", { method: "PUT", body: JSON.stringify({ salt: snapshot.salt, payload: snapshot.payload, expectedRevision: snapshot.revision }) }); snapshot = { ...snapshot, revision: pushed.current.revision, pending: false }; await putLocal(vaultKey(user.id), snapshot); status("Turso yazımı doğrulandı · revizyon " + snapshot.revision); return;
     }
-    if (remote.revision > snapshot.revision) { vault = await decryptEnvelope(remote.payload, masterPassword, remote.salt); snapshot = { salt: remote.salt, payload: remote.payload, revision: remote.revision, pending: false }; const upgraded = await upgradeLegacySnapshotIfNeeded(user.id, snapshot, masterPassword); if (upgraded.upgraded) snapshot = upgraded.snapshot; await putLocal(vaultKey(user.id), snapshot); renderGroups(); renderEntries(); showDetails(null); status(snapshot.pending ? "Eski kasa biçimi yükseltiliyor" : "Turso’dan güncellendi · revizyon " + remote.revision); if (snapshot.pending) setTimeout(syncNow, 100); }
+    if (remote.revision > snapshot.revision) { const opened = await decryptVaultWithSecretKeyPrompt(user.username, remote.payload, masterPassword, remote.salt); vault = opened.vault; snapshot = { salt: remote.salt, payload: remote.payload, revision: remote.revision, pending: false }; const upgraded = await upgradeLegacySnapshotIfNeeded(user.id, snapshot, masterPassword, opened.secretKey); if (upgraded.upgraded) snapshot = upgraded.snapshot; await putLocal(vaultKey(user.id), snapshot); renderGroups(); renderEntries(); showDetails(null); status(snapshot.pending ? "Eski kasa biçimi yükseltiliyor" : "Turso’dan güncellendi · revizyon " + remote.revision); if (snapshot.pending) setTimeout(syncNow, 100); }
     else if (remote.revision === snapshot.revision && remote.payload === snapshot.payload) status("Turso doğrulandı · revizyon " + remote.revision);
     else if (remote.revision < snapshot.revision) { await putLocal("conflict:" + user.id, remote); status("Turso eski sürüm döndürdü · yerel veri korundu", "conflict"); setTimeout(showConflictPrompt, 0); }
   } catch (e) { if (e.status === 401) { logout(); message("Oturum sona erdi veya bu cihazın izni kaldırıldı. Yeniden giriş yap."); } else status(navigator.onLine ? "Eşitleme hatası · yerel veri korundu" : "Çevrimdışı · eşitleme bekliyor", "pending"); } finally { syncing = false; } }
@@ -1680,6 +2049,20 @@ function wireResilience() {
   $("importExternalFile").onchange = () => importExternalVault($("importExternalFile").files?.[0]).finally(() => { $("importExternalFile").value = ""; });
   $("historyVault").onclick = openVaultHistory;
   $("closeHistory").onclick = () => $("historyDialog").close();
+  $("secretKeyManagement").onclick = openSecretKeyManager;
+  $("closeSecretKey").onclick = () => { pendingSecretKey = ""; emergencyKitDownloaded = false; $("secretKeyValue").textContent = ""; $("secretKeyMessage").textContent = ""; $("secretKeyDialog").close(); };
+  $("copySecretKey").onclick = () => copySecret($("secretKeyValue").textContent, "Secret Key");
+  $("downloadEmergencyKit").onclick = () => downloadEmergencyKitFile(pendingSecretKey);
+  $("confirmEmergencyKit").onchange = syncEnableSecretKeyButton;
+  $("enableSecretKey").onclick = enableSecretKeyProtection;
+  $("redownloadEmergencyKit").onclick = () => downloadEmergencyKitFile(activeSecretKey);
+  $("disableSecretKey").onclick = disableSecretKeyProtection;
+  $("secretKeyPromptForm").addEventListener("submit", event => {
+    event.preventDefault();
+    finishSecretKeyPrompt({ secretKey: $("promptSecretKeyInput").value.trim(), remember: $("rememberSecretKey").checked });
+  });
+  $("closeSecretKeyPrompt").onclick = $("cancelSecretKeyPrompt").onclick = () => finishSecretKeyPrompt(null);
+  $("secretKeyPromptDialog").addEventListener("cancel", event => { event.preventDefault(); finishSecretKeyPrompt(null); });
 }
 async function init() { try { await openDb(); } catch { message("Bu tarayıcı yerel şifreli depolamayı açamadı."); } wire(); wirePasswordChange(); wireResilience(); if ("serviceWorker" in navigator && location.protocol === "https:") navigator.serviceWorker.register("/sw.js").catch(() => {}); }
 init();

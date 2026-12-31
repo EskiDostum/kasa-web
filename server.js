@@ -383,6 +383,8 @@ async function revokeDevice(user, deviceId) {
   await sql(user, "DELETE FROM kasa_device_pairings WHERE user_id=? AND device_id=?", [arg("text", user.id), arg("text", deviceId)]);
   return Number(result.affected_row_count) === 1;
 }
+const MIN_VAULT_ITERATIONS = 310000;
+const MAX_VAULT_ITERATIONS = 2000000;
 function validateVaultPayload(data) {
   if (!data || typeof data.salt !== "string" || typeof data.payload !== "string" || !Number.isSafeInteger(data.expectedRevision) || data.expectedRevision < 0 || data.payload.length > 1500000) throw Object.assign(new Error("Geçersiz kasa verisi."), { status: 400 });
   const envelope = Buffer.from(data.payload, "base64");
@@ -391,7 +393,17 @@ function validateVaultPayload(data) {
   if (saltBytes.length !== 16 || saltBytes.toString("base64") !== data.salt) throw Object.assign(new Error("Kasa tuzu geçersiz."), { status: 400 });
   let box;
   try { box = JSON.parse(envelope.toString("utf8")); } catch { throw Object.assign(new Error("Şifreli kasa zarfı okunamadı."), { status: 400 }); }
-  if (!box || (box.Version !== 1 && box.Version !== 2) || (box.Version === 2 && box.KdfIterations !== KDF_ITERATIONS) || (box.Version === 1 && box.KdfIterations !== undefined && box.KdfIterations !== 0)) throw Object.assign(new Error("Kasa biçimi veya KDF ayarı desteklenmiyor."), { status: 400 });
+  if (!box || (box.Version !== 1 && box.Version !== 2 && box.Version !== 3)) throw Object.assign(new Error("Kasa biçimi veya KDF ayarı desteklenmiyor."), { status: 400 });
+  if (box.Version === 1 && box.KdfIterations !== undefined && box.KdfIterations !== 0) throw Object.assign(new Error("Kasa biçimi veya KDF ayarı desteklenmiyor."), { status: 400 });
+  if ((box.Version === 2 || box.Version === 3) && (!Number.isInteger(box.KdfIterations) || box.KdfIterations < MIN_VAULT_ITERATIONS || box.KdfIterations > MAX_VAULT_ITERATIONS)) throw Object.assign(new Error("Kasa biçimi veya KDF ayarı desteklenmiyor."), { status: 400 });
+  if (box.Version === 3) {
+    if (box.Cipher !== "AES-256-GCM" || box.Kdf !== "PBKDF2-SHA256" || typeof box.HasSecretKey !== "boolean") throw Object.assign(new Error("Kasa biçimi veya KDF ayarı desteklenmiyor."), { status: 400 });
+    try {
+      const iv = Buffer.from(box.IV || "", "base64"), cipher = Buffer.from(box.Ciphertext || "", "base64");
+      if (iv.length !== 12 || cipher.length < 16 || iv.toString("base64") !== box.IV || cipher.toString("base64") !== box.Ciphertext) throw new Error();
+    } catch { throw Object.assign(new Error("Kasa zarfı eksik veya bozuk."), { status: 400 }); }
+    return;
+  }
   try {
     const iv = Buffer.from(box.IV || "", "base64"), cipher = Buffer.from(box.Ciphertext || "", "base64"), mac = Buffer.from(box.MAC || "", "base64");
     if (iv.length !== 16 || cipher.length < 16 || cipher.length % 16 !== 0 || mac.length !== 32 || iv.toString("base64") !== box.IV || cipher.toString("base64") !== box.Ciphertext || mac.toString("base64") !== box.MAC) throw new Error();
@@ -742,4 +754,4 @@ if (require.main === module) {
   validateRuntimeConfig();
   server.listen(PORT, HOST, () => console.log(`Kasa Web API listening on ${HOST}:${PORT}`));
 }
-module.exports = { server, verifyPassword, parsePasswordHash, createPasswordHash, getAccountPasswordHash, canRestoreHistorySnapshot, fetchHistorySnapshot, rotateVaultPassword, writeVault, tursoEndpoint, checkOrigin, validateRuntimeConfig, securityHeaders, cookieFlags, secretMatches, issueDeviceChallenge, consumeDeviceChallenge, sessionFingerprint };
+module.exports = { server, verifyPassword, parsePasswordHash, createPasswordHash, getAccountPasswordHash, canRestoreHistorySnapshot, fetchHistorySnapshot, rotateVaultPassword, writeVault, validateVaultPayload, tursoEndpoint, checkOrigin, validateRuntimeConfig, securityHeaders, cookieFlags, secretMatches, issueDeviceChallenge, consumeDeviceChallenge, sessionFingerprint };
