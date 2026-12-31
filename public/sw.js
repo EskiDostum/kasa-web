@@ -1,5 +1,5 @@
 "use strict";
-const CACHE = "kasa-shell-v11";
+const CACHE = "kasa-shell-v12";
 const SHELL = ["/", "/styles.css", "/app.js", "/manifest.webmanifest"];
 
 function cacheKeyFor(pathname) {

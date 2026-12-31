@@ -53,6 +53,11 @@ After a successful first online login, the browser caches the app shell (matched
 - **Search, Tags & Sorting**: Search matches title, username, URL, group, notes, and comma-separated tags, including exact quoted phrases (`"..."`). Entries support sorting by favorites, title, or last updated.
 - **Password Generator**: Supports both random passwords (with ambiguous-character exclusion `0/O`, `1/l/I`) and memorable passphrases, plus a live strength/entropy meter in the generator and editor.
 - **Keyboard Shortcuts**: `Ctrl/Cmd+K` focuses search, `Ctrl/Cmd+Alt+N` creates a new entry, `Ctrl/Cmd+Shift+L` locks the vault, and `Esc` clears an active search query.
+- **Rich Item Categories & Custom Fields**: Supports `login`, `card`, `bank`, `identity`, `note`, `api`, `ssh`, `license`, and `wifi` item types with category sidebar filtering and per-entry custom fields (plain or concealed).
+- **Built-in TOTP / 2FA**: Pure WebCrypto RFC 6238 generator supporting Base32 secrets and `otpauth://totp/...` URIs (`SHA-1`/`SHA-256`/`SHA-512`, 6–8 digits) with live countdown and guarded clipboard copy.
+- **Local Watchtower**: Client-side security health dashboard scoring weak/reused passwords, `http://` URLs, logins missing TOTP, expiring cards/licenses, and duplicate entries without sending vault data externally.
+- **Entry History & External Import**: Keeps the last 10 versions per entry with one-click restore, and imports Bitwarden JSON or CSV exports without deleting existing items.
+- **Sessions & Audit UI**: Adds authenticated `GET /api/sessions`, `POST /api/sessions/revoke` (using hashed session fingerprints), and `GET /api/audit` endpoints backed by existing tables.
 
 ## Changing the master password
 

@@ -257,6 +257,103 @@ async function listDevices(user) {
   const result = await sql(user, "SELECT device_id,device_name,created_at,last_used_at FROM kasa_devices WHERE user_id=? ORDER BY created_at", [arg("text", user.id)]);
   return (result.rows || []).map(row => ({ id: cell(row[0]), name: cell(row[1]), createdAt: cell(row[2]), lastUsedAt: cell(row[3]) }));
 }
+function sessionFingerprint(sid) {
+  return crypto.createHash("sha256").update("kasa-session-fp:" + String(sid || "")).digest("hex").slice(0, 24);
+}
+async function listActiveSessions(user, currentSid) {
+  const now = Date.now();
+  const deviceNames = new Map();
+  try { for (const d of await listDevices(user)) deviceNames.set(d.id, d.name); } catch {}
+  const byId = new Map();
+  try {
+    const result = await sql(user, "SELECT sid,device_id,created_at,expires_at,absolute_expires_at FROM kasa_sessions WHERE user_id=? AND expires_at>? AND absolute_expires_at>? ORDER BY created_at DESC LIMIT 50", [arg("text", user.id), arg("integer", now), arg("integer", now)]);
+    for (const row of result.rows || []) {
+      const sid = cell(row[0]);
+      const deviceId = cell(row[1]);
+      if (!sid) continue;
+      const fp = sessionFingerprint(sid);
+      byId.set(fp, {
+        id: fp,
+        deviceId,
+        deviceName: deviceNames.get(deviceId) || "Onaylı cihaz",
+        createdAt: Number(cell(row[2])) || 0,
+        expiresAt: Number(cell(row[3])) || 0,
+        absoluteExpiresAt: Number(cell(row[4])) || 0,
+        isCurrent: sid === currentSid
+      });
+    }
+  } catch {}
+  for (const [sid, session] of sessions) {
+    if (session.userId !== user.id || session.expires <= now || (session.absoluteExpires || session.expires) <= now) continue;
+    const fp = sessionFingerprint(sid);
+    if (!byId.has(fp)) {
+      byId.set(fp, {
+        id: fp,
+        deviceId: session.deviceId,
+        deviceName: deviceNames.get(session.deviceId) || "Onaylı cihaz",
+        createdAt: Number(session.createdAt || 0),
+        expiresAt: Number(session.expires),
+        absoluteExpiresAt: Number(session.absoluteExpires || session.expires),
+        isCurrent: sid === currentSid
+      });
+    }
+  }
+  return Array.from(byId.values()).sort((a, b) => Number(b.isCurrent) - Number(a.isCurrent) || b.createdAt - a.createdAt);
+}
+async function revokeSessionByFingerprint(user, currentSid, fingerprint) {
+  if (typeof fingerprint !== "string" || !/^[a-f0-9]{24}$/.test(fingerprint)) {
+    throw Object.assign(new Error("Geçersiz oturum kimliği."), { status: 400 });
+  }
+  if (fingerprint === sessionFingerprint(currentSid)) {
+    throw Object.assign(new Error("Aktif oturumu buradan kapatamazsın; çıkış yap."), { status: 400 });
+  }
+  let targetSid = null;
+  for (const [sid, session] of sessions) {
+    if (session.userId === user.id && sessionFingerprint(sid) === fingerprint) {
+      targetSid = sid;
+      break;
+    }
+  }
+  if (!targetSid) {
+    const result = await sql(user, "SELECT sid FROM kasa_sessions WHERE user_id=? AND expires_at>? LIMIT 200", [arg("text", user.id), arg("integer", Date.now())]);
+    for (const row of result.rows || []) {
+      const sid = cell(row[0]);
+      if (sid && sessionFingerprint(sid) === fingerprint) {
+        targetSid = sid;
+        break;
+      }
+    }
+  }
+  if (!targetSid) return false;
+  sessions.delete(targetSid);
+  try { await sql(user, "DELETE FROM kasa_sessions WHERE user_id=? AND sid=?", [arg("text", user.id), arg("text", targetSid)]); } catch {}
+  return true;
+}
+async function fetchAuditEvents(user) {
+  const events = [];
+  try {
+    for (const device of await listDevices(user)) {
+      if (device.createdAt) events.push({ kind: "device_added", title: "Cihaz eklendi", detail: device.name, timestamp: device.createdAt });
+      if (device.lastUsedAt) events.push({ kind: "device_used", title: "Son cihaz girişi", detail: device.name, timestamp: device.lastUsedAt });
+    }
+  } catch {}
+  try {
+    const rec = await sql(user, "SELECT recovered_at,device_count,note FROM kasa_account_recovery WHERE user_id=? ORDER BY recovered_at DESC LIMIT 20", [arg("text", user.id)]);
+    for (const row of rec.rows || []) {
+      events.push({ kind: "recovery", title: "Cihaz kurtarma / sıfırlama", detail: `${Number(cell(row[1]) || 0)} cihaz sıfırlandı`, timestamp: cell(row[0]) });
+    }
+  } catch {}
+  try {
+    const hist = await sql(user, "SELECT revision,created_at FROM kasa_vault_history WHERE user_id=? ORDER BY revision DESC LIMIT 20", [arg("text", user.id)]);
+    for (const row of hist.rows || []) {
+      events.push({ kind: "vault_revision", title: "Kasa sürüm yedeği", detail: `Revizyon ${Number(cell(row[0]))}`, timestamp: cell(row[1]) });
+    }
+  } catch {}
+  return events
+    .filter(e => e.timestamp)
+    .sort((a, b) => String(b.timestamp).localeCompare(String(a.timestamp)))
+    .slice(0, 50);
+}
 function hashPairingCode(value) { return crypto.createHash("sha256").update(String(value)).digest("hex"); }
 async function createPairing(user, data) {
   const now = Date.now();
@@ -500,6 +597,22 @@ const server = http.createServer(async (req, res) => {
       if (!auth) return send(res, 401, { error: "Oturum açılmalı." });
       return send(res, 200, { currentDeviceId: auth.deviceId, devices: await listDevices(users[auth.username]) });
     }
+    if (req.method === "GET" && url.pathname === "/api/sessions") {
+      if (!auth) return send(res, 401, { error: "Oturum açılmalı." });
+      const currentSid = cookie(req, sessionCookieName()).split(".")[0];
+      return send(res, 200, { sessions: await listActiveSessions(users[auth.username], currentSid) });
+    }
+    if (req.method === "POST" && url.pathname === "/api/sessions/revoke") {
+      if (!auth) return send(res, 401, { error: "Oturum açılmalı." });
+      const body = await bodyJson(req, 4096);
+      const currentSid = cookie(req, sessionCookieName()).split(".")[0];
+      if (!await revokeSessionByFingerprint(users[auth.username], currentSid, body.sessionId)) return send(res, 404, { error: "Oturum bulunamadı." });
+      return send(res, 200, { revoked: true });
+    }
+    if (req.method === "GET" && url.pathname === "/api/audit") {
+      if (!auth) return send(res, 401, { error: "Oturum açılmalı." });
+      return send(res, 200, { events: await fetchAuditEvents(users[auth.username]) });
+    }
     if (req.method === "POST" && url.pathname === "/api/device/approve") {
       if (!auth) return send(res, 401, { error: "Oturum açılmalı." });
       const body = await bodyJson(req, 8192), account = users[auth.username];
@@ -629,4 +742,4 @@ if (require.main === module) {
   validateRuntimeConfig();
   server.listen(PORT, HOST, () => console.log(`Kasa Web API listening on ${HOST}:${PORT}`));
 }
-module.exports = { server, verifyPassword, parsePasswordHash, createPasswordHash, getAccountPasswordHash, canRestoreHistorySnapshot, fetchHistorySnapshot, rotateVaultPassword, writeVault, tursoEndpoint, checkOrigin, validateRuntimeConfig, securityHeaders, cookieFlags, secretMatches, issueDeviceChallenge, consumeDeviceChallenge };
+module.exports = { server, verifyPassword, parsePasswordHash, createPasswordHash, getAccountPasswordHash, canRestoreHistorySnapshot, fetchHistorySnapshot, rotateVaultPassword, writeVault, tursoEndpoint, checkOrigin, validateRuntimeConfig, securityHeaders, cookieFlags, secretMatches, issueDeviceChallenge, consumeDeviceChallenge, sessionFingerprint };

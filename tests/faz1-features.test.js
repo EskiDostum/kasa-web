@@ -7,7 +7,7 @@ const test = require("node:test");
 
 function loadAppHelpers() {
   const source = fs.readFileSync("public/app.js", "utf8");
-  const start = source.indexOf("function normalizeVault(");
+  const start = source.indexOf("const VALID_ENTRY_TYPES =");
   const normalizeEnd = source.indexOf("function isLegacyPayload(");
   const helpersStart = source.indexOf("const PASSPHRASE_WORDS = [");
   const helpersEnd = source.indexOf("function updateStrengthMeter(");
@@ -94,11 +94,11 @@ test("estimatePasswordStrength distinguishes weak and strong passwords", () => {
 test("Service Worker caches versioned shell assets by normalized pathname", () => {
   const sw = fs.readFileSync("public/sw.js", "utf8");
   const index = fs.readFileSync("public/index.html", "utf8");
-  assert.match(sw, /kasa-shell-v11/);
+  assert.match(sw, /kasa-shell-v12/);
   assert.match(sw, /function cacheKeyFor\(pathname\)/);
   assert.doesNotMatch(sw, /\|\|\s*url\.search/);
-  assert.match(index, /<script src="\/app\.js\?v=20261231-1"/);
-  assert.match(index, /href="\/styles\.css\?v=20261231-1"/);
+  assert.match(index, /<script src="\/app\.js\?v=20261231-2"/);
+  assert.match(index, /href="\/styles\.css\?v=20261231-2"/);
 });
 
 test("app.js avoids unsafe innerHTML and keeps reveal/large-type/archive/trash controls", () => {
