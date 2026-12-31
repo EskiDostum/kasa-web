@@ -109,22 +109,57 @@ function bodyJson(req, max = 2 * 1024 * 1024) {
     req.on("error", reject);
   });
 }
+const RP_ID = new URL(PUBLIC_ORIGIN).hostname;
+const passkeyChallenges = new Map();
+function isExactBase64(value, byteLength) {
+  if (typeof value !== "string" || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(value)) return false;
+  const buf = Buffer.from(value, "base64");
+  return buf.length === byteLength && buf.toString("base64") === value;
+}
 function parsePasswordHash(value) {
   const fields = String(value).split("$");
-  if (fields.length !== 4 || fields[0] !== "pbkdf2-sha256") return null;
-  const iterations = Number(fields[1]);
-  const salt = Buffer.from(fields[2], "base64");
-  const digest = Buffer.from(fields[3], "base64");
-  if (!Number.isInteger(iterations) || iterations < KDF_ITERATIONS || iterations > 1200000 || salt.length < 16 || digest.length !== 32 || salt.toString("base64") !== fields[2] || digest.toString("base64") !== fields[3]) return null;
-  return { iterations, salt, digest };
+  if (fields.length === 4 && fields[0] === "pbkdf2-sha256") {
+    const iterations = Number(fields[1]);
+    const salt = Buffer.from(fields[2], "base64");
+    const digest = Buffer.from(fields[3], "base64");
+    if (!Number.isInteger(iterations) || iterations < KDF_ITERATIONS || iterations > 1200000 || salt.length < 16 || digest.length !== 32 || salt.toString("base64") !== fields[2] || digest.toString("base64") !== fields[3]) return null;
+    return { mode: "legacy", iterations, salt, digest };
+  }
+  if (fields.length === 7 && fields[0] === "authv2" && fields[3] === "pbkdf2-sha256") {
+    const authSalt = fields[1];
+    const clientIterations = Number(fields[2]);
+    const serverIterations = Number(fields[4]);
+    const salt = Buffer.from(fields[5], "base64");
+    const digest = Buffer.from(fields[6], "base64");
+    if (!isExactBase64(authSalt, 16) || !Number.isInteger(clientIterations) || clientIterations < 310000 || clientIterations > 2000000 || !Number.isInteger(serverIterations) || serverIterations < 100000 || serverIterations > 1200000 || salt.length < 16 || digest.length !== 32 || salt.toString("base64") !== fields[5] || digest.toString("base64") !== fields[6]) return null;
+    return { mode: "v2", authSalt, clientIterations, iterations: serverIterations, salt, digest };
+  }
+  return null;
 }
 function verifyPassword(password, value) {
   const parsed = parsePasswordHash(value);
-  if (!parsed || typeof password !== "string" || password.length > 1024) return Promise.resolve(false);
+  if (!parsed || parsed.mode !== "legacy" || typeof password !== "string" || password.length > 1024) return Promise.resolve(false);
   return new Promise((resolve, reject) => crypto.pbkdf2(password, parsed.salt, parsed.iterations, 32, "sha256", (err, actual) => {
     if (err) return reject(err);
     resolve(crypto.timingSafeEqual(actual, parsed.digest));
   }));
+}
+function verifyAuthKeyV2(authKeyB64, value) {
+  const parsed = parsePasswordHash(value);
+  if (!parsed || parsed.mode !== "v2" || !isExactBase64(authKeyB64, 32)) return Promise.resolve(false);
+  const keyBytes = Buffer.from(authKeyB64, "base64");
+  return new Promise((resolve, reject) => crypto.pbkdf2(keyBytes, parsed.salt, parsed.iterations, 32, "sha256", (err, actual) => {
+    keyBytes.fill(0);
+    if (err) return reject(err);
+    resolve(crypto.timingSafeEqual(actual, parsed.digest));
+  }));
+}
+function verifyAuthCredential(body, storedHash) {
+  const parsed = parsePasswordHash(storedHash);
+  if (!parsed) return Promise.resolve(false);
+  if (parsed.mode === "v2") return verifyAuthKeyV2(body?.authKey, storedHash);
+  const password = typeof body === "string" ? body : (typeof body?.password === "string" ? body.password : "");
+  return verifyPassword(password, storedHash);
 }
 function createPasswordHash(password) {
   const salt = crypto.randomBytes(16);
@@ -132,6 +167,118 @@ function createPasswordHash(password) {
     if (err) return reject(err);
     resolve(`pbkdf2-sha256$${KDF_ITERATIONS}$${salt.toString("base64")}$${digest.toString("base64")}`);
   }));
+}
+function createAuthV2Hash(authSaltB64, authKeyB64, clientIterations = KDF_ITERATIONS) {
+  if (!isExactBase64(authSaltB64, 16) || !isExactBase64(authKeyB64, 32) || !Number.isInteger(clientIterations) || clientIterations < 310000 || clientIterations > 2000000) {
+    throw Object.assign(new Error("Auth v2 parametreleri geçersiz."), { status: 400 });
+  }
+  const serverSalt = crypto.randomBytes(16);
+  const serverIterations = 100000;
+  const keyBytes = Buffer.from(authKeyB64, "base64");
+  return new Promise((resolve, reject) => crypto.pbkdf2(keyBytes, serverSalt, serverIterations, 32, "sha256", (err, digest) => {
+    keyBytes.fill(0);
+    if (err) return reject(err);
+    resolve(`authv2$${authSaltB64}$${clientIterations}$pbkdf2-sha256$${serverIterations}$${serverSalt.toString("base64")}$${digest.toString("base64")}`);
+  }));
+}
+function dummyAuthSalt(username) {
+  return crypto.createHmac("sha256", SESSION_SECRET || "kasa-dummy-auth-params").update("auth-salt:" + String(username || "")).digest().subarray(0, 16).toString("base64");
+}
+async function fetchHibpRange(prefix, fetchImpl = fetch) {
+  const clean = String(prefix || "").toUpperCase();
+  if (!/^[0-9A-F]{5}$/.test(clean)) throw Object.assign(new Error("HIBP öneki 5 hex karakter olmalı."), { status: 400 });
+  let response;
+  try {
+    response = await fetchImpl(`https://api.pwnedpasswords.com/range/${clean}`, {
+      method: "GET",
+      redirect: "error",
+      headers: { "Add-Padding": "true", "User-Agent": "kasa-web-watchtower/1.0" },
+      signal: AbortSignal.timeout(5000)
+    });
+  } catch {
+    throw Object.assign(new Error("HIBP servisine ulaşılamadı; yerel Watchtower kontrolleri çalışmaya devam ediyor."), { status: 502 });
+  }
+  if (!response.ok) throw Object.assign(new Error("HIBP servisi geçici olarak yanıt veremedi."), { status: 502 });
+  const text = await response.text();
+  if (Buffer.byteLength(text, "utf8") > 262144) throw Object.assign(new Error("HIBP yanıtı beklenenden büyük."), { status: 502 });
+  const lines = text.split(/\r?\n/).map(line => line.trim().toUpperCase()).filter(line => /^[0-9A-F]{35}:\d+$/.test(line));
+  return { prefix: clean, suffixes: lines.join("\n") };
+}
+function sha256Buf(data) { return crypto.createHash("sha256").update(data).digest(); }
+function base64urlToBuf(value, label = "WebAuthn verisi") {
+  if (typeof value !== "string" || !/^[A-Za-z0-9_-]+$/.test(value) || value.length % 4 === 1) throw new Error(`${label} geçersiz.`);
+  return Buffer.from(value, "base64url");
+}
+function parseAuthenticatorData(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 37) throw new Error("WebAuthn authenticatorData geçersiz.");
+  const rpIdHash = buf.subarray(0, 32);
+  const flags = buf[32];
+  const signCount = buf.readUInt32BE(33);
+  return { rpIdHash, flags, userPresent: !!(flags & 0x01), userVerified: !!(flags & 0x04), signCount };
+}
+function verifyWebAuthnClientData(clientDataB64u, expectedType, expectedChallenge, expectedOrigin) {
+  const clientBuf = base64urlToBuf(clientDataB64u, "clientDataJSON");
+  let data;
+  try { data = JSON.parse(clientBuf.toString("utf8")); } catch { throw new Error("WebAuthn clientDataJSON okunamadı."); }
+  if (!data || data.type !== expectedType || data.origin !== expectedOrigin || data.crossOrigin === true) throw new Error("WebAuthn kaynak veya tür doğrulanamadı.");
+  if (typeof data.challenge !== "string" || !secretMatches(expectedChallenge, data.challenge)) throw new Error("WebAuthn challenge uyuşmuyor.");
+  return clientBuf;
+}
+function verifyWebAuthnRegistration(input, expected) {
+  verifyWebAuthnClientData(input?.clientDataJSON, "webauthn.create", expected.expectedChallenge, expected.expectedOrigin);
+  const authBuf = base64urlToBuf(input?.authenticatorData, "authenticatorData");
+  const authData = parseAuthenticatorData(authBuf);
+  const expectedHash = sha256Buf(expected.expectedRpId);
+  if (!crypto.timingSafeEqual(authData.rpIdHash, expectedHash)) throw new Error("WebAuthn rpIdHash uyuşmuyor.");
+  if (!authData.userPresent) throw new Error("WebAuthn kullanıcı onayı (UP) eksik.");
+  const spkiBuf = base64urlToBuf(input?.publicKeySpki, "publicKeySpki");
+  const pubKey = crypto.createPublicKey({ key: spkiBuf, format: "der", type: "spki" });
+  if (!["ec", "rsa"].includes(pubKey.asymmetricKeyType)) throw new Error("Desteklenmeyen passkey anahtar türü.");
+  return { signCount: authData.signCount, publicKeySpki: spkiBuf.toString("base64url") };
+}
+function verifyWebAuthnAssertion(input, expected) {
+  const clientBuf = verifyWebAuthnClientData(input?.clientDataJSON, "webauthn.get", expected.expectedChallenge, expected.expectedOrigin);
+  const authBuf = base64urlToBuf(input?.authenticatorData, "authenticatorData");
+  const authData = parseAuthenticatorData(authBuf);
+  const expectedHash = sha256Buf(expected.expectedRpId);
+  if (!crypto.timingSafeEqual(authData.rpIdHash, expectedHash)) throw new Error("WebAuthn rpIdHash uyuşmuyor.");
+  if (!authData.userPresent) throw new Error("WebAuthn kullanıcı onayı (UP) eksik.");
+  const spkiBuf = base64urlToBuf(expected.publicKeySpki, "publicKeySpki");
+  const pubKey = crypto.createPublicKey({ key: spkiBuf, format: "der", type: "spki" });
+  const sigBuf = base64urlToBuf(input?.signature, "signature");
+  const signedData = Buffer.concat([authBuf, sha256Buf(clientBuf)]);
+  if (!crypto.verify("sha256", signedData, pubKey, sigBuf)) throw new Error("WebAuthn imzası geçersiz.");
+  const stored = Number(expected.storedSignCount || 0);
+  if ((stored > 0 || authData.signCount > 0) && authData.signCount <= stored) throw new Error("WebAuthn sayaç değeri geri gitmiş (olası klon anahtar).");
+  return { signCount: authData.signCount };
+}
+function issuePasskeyChallenge(username, purpose) {
+  const now = Date.now();
+  for (const [id, rec] of passkeyChallenges) if (rec.expiresAt <= now) passkeyChallenges.delete(id);
+  while (passkeyChallenges.size >= 512) passkeyChallenges.delete(passkeyChallenges.keys().next().value);
+  const challengeId = crypto.randomBytes(24).toString("base64url");
+  const challenge = crypto.randomBytes(32).toString("base64url");
+  passkeyChallenges.set(challengeId, { username, purpose, challenge, expiresAt: now + 5 * 60 * 1000 });
+  return { challengeId, challenge, rpId: RP_ID };
+}
+function consumePasskeyChallenge(challengeId, username, purpose) {
+  const now = Date.now();
+  if (typeof challengeId !== "string") return null;
+  const rec = passkeyChallenges.get(challengeId);
+  passkeyChallenges.delete(challengeId);
+  if (!rec || rec.expiresAt <= now || rec.username !== username || rec.purpose !== purpose) return null;
+  return rec.challenge;
+}
+async function listPasskeys(user) {
+  if (!user?.url || !user.token) return [];
+  try {
+    const result = await sql(user, "SELECT id,name,public_key_spki,sign_count,transports,created_at,last_used_at FROM kasa_passkeys WHERE user_id=? ORDER BY created_at DESC", [arg("text", user.id)]);
+    return (result.rows || []).map(row => {
+      let transports = [];
+      try { const parsed = JSON.parse(cell(row[4]) || "[]"); if (Array.isArray(parsed)) transports = parsed.filter(t => typeof t === "string"); } catch {}
+      return { id: cell(row[0]), name: cell(row[1]), publicKeySpki: cell(row[2]), signCount: Number(cell(row[3]) || 0), transports, createdAt: cell(row[5]), lastUsedAt: cell(row[6]) };
+    });
+  } catch { return []; }
 }
 const DUMMY_PASSWORD_HASH = "pbkdf2-sha256$600000$AAAAAAAAAAAAAAAAAAAAAA==$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
 async function authorized(req, options = {}) {
@@ -480,6 +627,34 @@ const server = http.createServer(async (req, res) => {
   if (req.method === "GET" && staticFile(res, url.pathname)) return;
   if (url.pathname.startsWith("/api/") && req.method !== "GET" && !checkOrigin(req)) return send(res, 403, { error: "İstek kaynağı reddedildi." });
   try {
+    if (req.method === "POST" && url.pathname === "/api/auth/params") {
+      const body = await bodyJson(req, 4096), submitted = typeof body.username === "string" ? body.username : "";
+      const username = submitted.length <= 64 ? submitted.toLocaleLowerCase("tr-TR").trim() : "";
+      if (!allowRequestWindow(clientAddress(req) + ":auth-params", 40, 60 * 1000)) return send(res, 429, { error: "Çok fazla istek. Bir dakika sonra tekrar dene." });
+      const account = Object.hasOwn(users, username) ? users[username] : null;
+      const hash = account ? await getAccountPasswordHash(account) : "";
+      const parsed = hash ? parsePasswordHash(hash) : null;
+      if (parsed && parsed.mode === "v2") {
+        return send(res, 200, { mode: "v2", authSalt: parsed.authSalt, iterations: parsed.clientIterations });
+      }
+      return send(res, 200, { mode: "legacy", authSalt: dummyAuthSalt(username), iterations: KDF_ITERATIONS });
+    }
+    if (req.method === "POST" && url.pathname === "/api/passkeys/login/options") {
+      const body = await bodyJson(req, 4096), submitted = typeof body.username === "string" ? body.username : "";
+      const username = submitted.length <= 64 ? submitted.toLocaleLowerCase("tr-TR").trim() : "";
+      if (!allowRequestWindow(clientAddress(req) + ":passkey-opts", 30, 60 * 1000)) return send(res, 429, { error: "Çok fazla passkey isteği. Bir dakika sonra tekrar dene." });
+      const account = Object.hasOwn(users, username) ? users[username] : null;
+      const keys = account ? await listPasskeys(account) : [];
+      if (!keys.length) return send(res, 200, { required: false });
+      const challenge = issuePasskeyChallenge(username, "login");
+      return send(res, 200, {
+        required: true,
+        challengeId: challenge.challengeId,
+        challenge: challenge.challenge,
+        rpId: challenge.rpId,
+        allowCredentials: keys.map(k => ({ id: k.id, type: "public-key", transports: k.transports }))
+      });
+    }
     if (req.method === "POST" && url.pathname === "/api/device/challenge") {
       const body = await bodyJson(req, 8192), username = typeof body.username === "string" ? body.username.toLocaleLowerCase("tr-TR").trim() : "";
       const purpose = body.purpose;
@@ -490,13 +665,12 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "POST" && url.pathname === "/api/device/bootstrap") {
       const body = await bodyJson(req, 16384), username = typeof body.username === "string" ? body.username.toLocaleLowerCase("tr-TR").trim() : "";
       const user = Object.hasOwn(users, username) ? users[username] : null;
-      const password = typeof body.password === "string" ? body.password : "";
       const bucket = clientAddress(req) + ":" + username, now = Date.now();
       pruneLoginFailures(now);
       const record = loginFailures.get(bucket) || { count: 0, until: 0 };
       if (record.until > now) return send(res, 429, { error: "Çok fazla başarısız kurulum denemesi. Daha sonra tekrar dene." });
       const passwordHash = user ? await getAccountPasswordHash(user) : DUMMY_PASSWORD_HASH;
-      const passwordOk = await verifyPassword(password, passwordHash);
+      const passwordOk = await verifyAuthCredential(body, passwordHash);
       if (!user || !passwordOk || !secretMatches(user.setupCode, body.setupCode)) { record.count++; record.lastAttempt = now; if (record.count >= 6) { record.count = 0; record.until = now + 5 * 60 * 1000; } loginFailures.set(bucket, record); return send(res, 401, { error: "İlk cihaz kurulumu doğrulanamadı." }); }
       if (!validDeviceId(body.deviceId) || !validDeviceName(body.deviceName) || !importDevicePublicKey(body.publicKey) || !consumeDeviceChallenge(body.challengeId, username, body.deviceId, "bootstrap", body.signature, body.publicKey)) { record.count++; record.lastAttempt = now; if (record.count >= 6) { record.count = 0; record.until = now + 5 * 60 * 1000; } loginFailures.set(bucket, record); return send(res, 401, { error: "İlk cihaz kurulumu doğrulanamadı." }); }
       loginFailures.delete(bucket);
@@ -521,10 +695,9 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, { approved: !!state?.approved, expired: !state });
     }
     if (req.method === "POST" && url.pathname === "/api/login") {
-      const body = await bodyJson(req, 8192);
+      const body = await bodyJson(req, 16384);
       const submittedUsername = typeof body.username === "string" ? body.username : "";
       const username = submittedUsername.length <= 64 ? submittedUsername.toLocaleLowerCase("tr-TR").trim() : "";
-      const password = typeof body.password === "string" ? body.password : "";
       const user = Object.hasOwn(users, username) ? users[username] : null;
       const ip = clientAddress(req);
       const bucket = ip + ":" + username;
@@ -536,7 +709,7 @@ const server = http.createServer(async (req, res) => {
       const effectiveRecord = loginFailures.get(bucket) || record;
       if (effectiveRecord.until > now) return send(res, 429, { error: "Çok fazla başarısız giriş. Birkaç dakika sonra tekrar dene." });
       const passwordHash = user ? await getAccountPasswordHash(user) : DUMMY_PASSWORD_HASH;
-      const passwordOk = await verifyPassword(password, passwordHash);
+      const passwordOk = await verifyAuthCredential(body, passwordHash);
       if (!user || !passwordOk) {
         effectiveRecord.count += 1; effectiveRecord.lastAttempt = now; if (effectiveRecord.count >= 6) { effectiveRecord.count = 0; effectiveRecord.until = now + 5 * 60 * 1000; }
         loginFailures.set(bucket, effectiveRecord);
@@ -550,6 +723,26 @@ const server = http.createServer(async (req, res) => {
         loginFailures.set(bucket, effectiveRecord);
         await savePersistentFailure(user, bucket, effectiveRecord);
         return send(res, 401, { error: "Kullanıcı adı, parola veya onaylı cihaz doğrulanamadı." });
+      }
+      const userPasskeys = await listPasskeys(user);
+      if (userPasskeys.length > 0) {
+        const pk = body.passkey;
+        const pkChallenge = pk && consumePasskeyChallenge(pk.challengeId, username, "login");
+        const matched = pk && userPasskeys.find(item => item.id === pk.credentialId);
+        let pkOk = false;
+        if (pkChallenge && matched) {
+          try {
+            const verified = verifyWebAuthnAssertion(pk, { publicKeySpki: matched.publicKeySpki, storedSignCount: matched.signCount, expectedChallenge: pkChallenge, expectedOrigin: PUBLIC_ORIGIN, expectedRpId: RP_ID });
+            await sql(user, "UPDATE kasa_passkeys SET sign_count=?,last_used_at=CURRENT_TIMESTAMP WHERE id=? AND user_id=?", [arg("integer", verified.signCount), arg("text", matched.id), arg("text", user.id)]);
+            pkOk = true;
+          } catch {}
+        }
+        if (!pkOk) {
+          effectiveRecord.count += 1; effectiveRecord.lastAttempt = now; if (effectiveRecord.count >= 6) { effectiveRecord.count = 0; effectiveRecord.until = now + 5 * 60 * 1000; }
+          loginFailures.set(bucket, effectiveRecord);
+          await savePersistentFailure(user, bucket, effectiveRecord);
+          return send(res, 401, { error: "Passkey / güvenlik anahtarı doğrulaması başarısız." });
+        }
       }
       await sql(user, "UPDATE kasa_devices SET last_used_at=CURRENT_TIMESTAMP WHERE user_id=? AND device_id=?", [arg("text", user.id), arg("text", body.deviceId)]);
       loginFailures.delete(bucket);
@@ -594,37 +787,117 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "POST" && url.pathname === "/api/password/change") {
       if (!auth) return send(res, 401, { error: "Oturum açılmalı." });
       const body = await bodyJson(req), account = users[auth.username];
+      const useV2 = typeof body.newAuthSalt === "string" && typeof body.newAuthKey === "string";
       const currentPassword = typeof body.currentPassword === "string" ? body.currentPassword : "";
       const newPassword = typeof body.newPassword === "string" ? body.newPassword : "";
-      if (newPassword.length < 12 || newPassword.length > 1024 || newPassword === currentPassword) return send(res, 400, { error: "Yeni parola en az 12 karakter olmalı ve mevcut paroladan farklı olmalı." });
+      if (!useV2 && (newPassword.length < 12 || newPassword.length > 1024 || newPassword === currentPassword)) return send(res, 400, { error: "Yeni parola en az 12 karakter olmalı ve mevcut paroladan farklı olmalı." });
       const bucket = clientAddress(req) + ":password-change:" + auth.username, now = Date.now();
       pruneLoginFailures(now);
       const failures = loginFailures.get(bucket) || { count: 0, until: 0 };
       if (failures.until > now) return send(res, 429, { error: "Çok fazla başarısız parola değişikliği denemesi. Birkaç dakika sonra tekrar dene." });
       const currentHash = await getAccountPasswordHash(account);
-      if (!await verifyPassword(currentPassword, currentHash)) {
+      const currentOk = await verifyAuthCredential({ password: currentPassword, authKey: body.currentAuthKey ?? body.authKey }, currentHash);
+      if (!currentOk) {
         failures.count++; failures.lastAttempt = now;
         if (failures.count >= 6) { failures.count = 0; failures.until = now + 5 * 60 * 1000; }
         loginFailures.set(bucket, failures);
         return send(res, 401, { error: "Mevcut parola doğrulanamadı." });
       }
-      const result = await rotateVaultPassword(account, body, await createPasswordHash(newPassword));
+      if (useV2 && await verifyAuthKeyV2(body.newAuthKey, currentHash)) {
+        return send(res, 400, { error: "Yeni parola mevcut paroladan farklı olmalı." });
+      }
+      const nextHash = useV2 ? await createAuthV2Hash(body.newAuthSalt, body.newAuthKey, Number.isInteger(body.clientIterations) ? body.clientIterations : KDF_ITERATIONS) : await createPasswordHash(newPassword);
+      const result = await rotateVaultPassword(account, body, nextHash);
       if (result.conflict) return send(res, 409, { error: "Kasa bu sırada başka bir cihazda değiştirildi; yeniden eşitleyip tekrar dene.", revision: result.current?.revision ?? null });
       loginFailures.delete(bucket);
       for (const [sid, session] of sessions) if (session.username === auth.username && session !== auth) sessions.delete(sid);
       try { await sql(account, "DELETE FROM kasa_sessions WHERE username=? AND sid<>?", [arg("text", auth.username), arg("text", cookie(req, sessionCookieName()).split(".")[0])]); } catch {}
-      return send(res, 200, { revision: result.current.revision });
+      return send(res, 200, { revision: result.current.revision, authMode: useV2 ? "v2" : "legacy" });
+    }
+    if (req.method === "POST" && url.pathname === "/api/password/upgrade-auth") {
+      if (!auth) return send(res, 401, { error: "Oturum açılmalı." });
+      const body = await bodyJson(req, 8192), account = users[auth.username];
+      const bucket = clientAddress(req) + ":upgrade-auth:" + auth.username, now = Date.now();
+      pruneLoginFailures(now);
+      const failures = loginFailures.get(bucket) || { count: 0, until: 0 };
+      if (failures.until > now) return send(res, 429, { error: "Çok fazla deneme. Birkaç dakika sonra tekrar dene." });
+      const currentHash = await getAccountPasswordHash(account);
+      const currentOk = await verifyAuthCredential({ password: body.currentPassword ?? body.password, authKey: body.currentAuthKey ?? body.authKey }, currentHash);
+      if (!currentOk) {
+        failures.count++; failures.lastAttempt = now;
+        if (failures.count >= 6) { failures.count = 0; failures.until = now + 5 * 60 * 1000; }
+        loginFailures.set(bucket, failures);
+        return send(res, 401, { error: "Mevcut parola doğrulanamadı." });
+      }
+      const nextHash = await createAuthV2Hash(body.newAuthSalt, body.newAuthKey, Number.isInteger(body.clientIterations) ? body.clientIterations : KDF_ITERATIONS);
+      const result = await sql(account, "UPDATE kasa_vault SET password_hash=? WHERE user_id=?", [arg("text", nextHash), arg("text", account.id)]);
+      if (Number(result.affected_row_count) !== 1) return send(res, 409, { error: "Kasa kaydı bulunamadı." });
+      try { await sql(account, "UPDATE kasa_vault_history SET password_hash=? WHERE user_id=? AND password_hash=?", [arg("text", nextHash), arg("text", account.id), arg("text", currentHash)]); } catch {}
+      loginFailures.delete(bucket);
+      return send(res, 200, { upgraded: true, authMode: "v2" });
+    }
+    if (req.method === "POST" && url.pathname === "/api/watchtower/pwned-range") {
+      if (!auth) return send(res, 401, { error: "Oturum açılmalı." });
+      if (!allowRequestWindow(auth.username + ":hibp", 60, 60 * 1000)) return send(res, 429, { error: "Çok fazla sızıntı kontrolü isteği. Bir dakika sonra tekrar dene." });
+      const body = await bodyJson(req, 1024);
+      const result = await fetchHibpRange(body?.prefix);
+      return send(res, 200, result);
+    }
+    if (req.method === "GET" && url.pathname === "/api/passkeys") {
+      if (!auth) return send(res, 401, { error: "Oturum açılmalı." });
+      const keys = await listPasskeys(users[auth.username]);
+      return send(res, 200, { passkeys: keys.map(k => ({ id: k.id, name: k.name, createdAt: k.createdAt, lastUsedAt: k.lastUsedAt })) });
+    }
+    if (req.method === "POST" && url.pathname === "/api/passkeys/register/options") {
+      if (!auth) return send(res, 401, { error: "Oturum açılmalı." });
+      const challenge = issuePasskeyChallenge(auth.username, "register");
+      const existing = await listPasskeys(users[auth.username]);
+      return send(res, 200, {
+        challengeId: challenge.challengeId,
+        challenge: challenge.challenge,
+        rp: { name: "Kasa Web", id: challenge.rpId },
+        user: { id: Buffer.from(auth.userId, "utf8").toString("base64url"), name: auth.username, displayName: auth.username },
+        excludeCredentials: existing.map(k => ({ id: k.id, type: "public-key", transports: k.transports }))
+      });
+    }
+    if (req.method === "POST" && url.pathname === "/api/passkeys/register/verify") {
+      if (!auth) return send(res, 401, { error: "Oturum açılmalı." });
+      const body = await bodyJson(req, 16384), account = users[auth.username];
+      const expectedChallenge = consumePasskeyChallenge(body.challengeId, auth.username, "register");
+      if (!expectedChallenge) return send(res, 400, { error: "Passkey doğrulama süresi doldu; tekrar dene." });
+      const id = typeof body.credentialId === "string" && /^[A-Za-z0-9_-]{16,512}$/.test(body.credentialId) ? body.credentialId : "";
+      const name = typeof body.name === "string" && body.name.trim() ? body.name.trim().slice(0, 64) : "Passkey";
+      if (!id) return send(res, 400, { error: "Passkey kimliği geçersiz." });
+      let verified;
+      try { verified = verifyWebAuthnRegistration(body, { expectedChallenge, expectedOrigin: PUBLIC_ORIGIN, expectedRpId: RP_ID }); }
+      catch (err) { return send(res, 400, { error: err.message }); }
+      const transports = Array.isArray(body.transports) ? JSON.stringify(body.transports.filter(t => typeof t === "string").slice(0, 6)) : "[]";
+      try {
+        await sql(account, "INSERT INTO kasa_passkeys(id,user_id,username,name,public_key_spki,sign_count,transports) VALUES(?,?,?,?,?,?,?)", [arg("text", id), arg("text", account.id), arg("text", auth.username), arg("text", name), arg("text", verified.publicKeySpki), arg("integer", verified.signCount), arg("text", transports)]);
+      } catch {
+        return send(res, 503, { error: "Passkey tablosu bulunamadı. Önce passkey-migration.sql dosyasını çalıştır." });
+      }
+      return send(res, 200, { registered: true, id, name });
+    }
+    if (req.method === "POST" && url.pathname === "/api/passkeys/delete") {
+      if (!auth) return send(res, 401, { error: "Oturum açılmalı." });
+      const body = await bodyJson(req, 4096), account = users[auth.username];
+      const currentHash = await getAccountPasswordHash(account);
+      if (!await verifyAuthCredential(body, currentHash)) return send(res, 401, { error: "Parola doğrulanamadı." });
+      if (typeof body.id !== "string" || !/^[A-Za-z0-9_-]{16,512}$/.test(body.id)) return send(res, 400, { error: "Geçersiz passkey kimliği." });
+      const result = await sql(account, "DELETE FROM kasa_passkeys WHERE id=? AND user_id=?", [arg("text", body.id), arg("text", account.id)]);
+      if (Number(result.affected_row_count) !== 1) return send(res, 404, { error: "Passkey bulunamadı." });
+      return send(res, 200, { deleted: true });
     }
     if (req.method === "POST" && url.pathname === "/api/account/recover") {
       const body = await bodyJson(req, 8192), username = typeof body.username === "string" ? body.username.toLocaleLowerCase("tr-TR").trim() : "";
       const account = Object.hasOwn(users, username) ? users[username] : null;
-      const password = typeof body.password === "string" ? body.password : "";
       const bucket = clientAddress(req) + ":account-recovery:" + username, now = Date.now();
       pruneLoginFailures(now);
       const failures = loginFailures.get(bucket) || { count: 0, until: 0 };
       if (failures.until > now) return send(res, 429, { error: "Çok fazla kurtarma denemesi. Birkaç dakika sonra tekrar dene." });
       const hash = account ? await getAccountPasswordHash(account) : DUMMY_PASSWORD_HASH;
-      if (!account || !await verifyPassword(password, hash) || !secretMatches(account.setupCode, body.setupCode)) {
+      if (!account || !await verifyAuthCredential(body, hash) || !secretMatches(account.setupCode, body.setupCode)) {
         failures.count++; failures.lastAttempt = now;
         if (failures.count >= 6) { failures.count = 0; failures.until = now + 5 * 60 * 1000; }
         loginFailures.set(bucket, failures);
@@ -634,6 +907,7 @@ const server = http.createServer(async (req, res) => {
       await sql(account, "DELETE FROM kasa_devices WHERE user_id=?", [arg("text", account.id)]);
       await sql(account, "DELETE FROM kasa_device_pairings WHERE user_id=?", [arg("text", account.id)]);
       await sql(account, "DELETE FROM kasa_sessions WHERE user_id=?", [arg("text", account.id)]);
+      try { await sql(account, "DELETE FROM kasa_passkeys WHERE user_id=?", [arg("text", account.id)]); } catch {}
       await sql(account, "INSERT INTO kasa_account_recovery(id,user_id,device_count,note) VALUES(?,?,?,?)", [arg("text", crypto.randomBytes(24).toString("base64url")), arg("text", account.id), arg("integer", count), arg("text", "Setup code account recovery completed")]);
       for (const [sid, session] of sessions) if (session.username === username) sessions.delete(sid);
       loginFailures.delete(bucket);
@@ -666,7 +940,7 @@ const server = http.createServer(async (req, res) => {
       pruneLoginFailures(now);
       const failures = loginFailures.get(bucket) || { count: 0, until: 0 };
       if (failures.until > now) return send(res, 429, { error: "Çok fazla başarısız cihaz onayı. Birkaç dakika sonra tekrar dene." });
-      const passwordOk = await verifyPassword(body.password, await getAccountPasswordHash(account));
+      const passwordOk = await verifyAuthCredential(body, await getAccountPasswordHash(account));
       const code = typeof body.code === "string" ? body.code.trim() : "";
       if (!passwordOk) {
         failures.count++; failures.lastAttempt = now;
@@ -699,7 +973,7 @@ const server = http.createServer(async (req, res) => {
       pruneLoginFailures(now);
       const failures = loginFailures.get(bucket) || { count: 0, until: 0 };
       if (failures.until > now) return send(res, 429, { error: "Çok fazla başarısız cihaz işlemi. Birkaç dakika sonra tekrar dene." });
-      if (!await verifyPassword(body.password, await getAccountPasswordHash(account))) {
+      if (!await verifyAuthCredential(body, await getAccountPasswordHash(account))) {
         failures.count++; failures.lastAttempt = now;
         if (failures.count >= 6) { failures.count = 0; failures.until = now + 5 * 60 * 1000; }
         loginFailures.set(bucket, failures);
@@ -788,4 +1062,4 @@ if (require.main === module) {
   validateRuntimeConfig();
   server.listen(PORT, HOST, () => console.log(`Kasa Web API listening on ${HOST}:${PORT}`));
 }
-module.exports = { server, verifyPassword, parsePasswordHash, createPasswordHash, getAccountPasswordHash, canRestoreHistorySnapshot, fetchHistorySnapshot, rotateVaultPassword, writeVault, validateVaultPayload, tursoEndpoint, checkOrigin, validateRuntimeConfig, securityHeaders, cookieFlags, secretMatches, issueDeviceChallenge, consumeDeviceChallenge, sessionFingerprint, SESSION_IDLE_MINUTES, SESSION_MAX_MINUTES, SESSION_MS, ABSOLUTE_SESSION_MS };
+module.exports = { server, verifyPassword, verifyAuthKeyV2, verifyAuthCredential, parsePasswordHash, createPasswordHash, createAuthV2Hash, fetchHibpRange, parseAuthenticatorData, verifyWebAuthnRegistration, verifyWebAuthnAssertion, issuePasskeyChallenge, consumePasskeyChallenge, getAccountPasswordHash, canRestoreHistorySnapshot, fetchHistorySnapshot, rotateVaultPassword, writeVault, validateVaultPayload, tursoEndpoint, checkOrigin, validateRuntimeConfig, securityHeaders, cookieFlags, secretMatches, issueDeviceChallenge, consumeDeviceChallenge, sessionFingerprint, SESSION_IDLE_MINUTES, SESSION_MAX_MINUTES, SESSION_MS, ABSOLUTE_SESSION_MS };
