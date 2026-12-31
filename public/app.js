@@ -1,11 +1,14 @@
 "use strict";
 const $ = id => document.getElementById(id);
 const ITERATIONS = 600000;
-const IDLE_LOCK_MS = 10 * 60 * 1000;
+const DEFAULT_IDLE_MINUTES = 15;
+const VALID_IDLE_MINUTES = [1, 5, 10, 15, 30];
+const IDLE_LOCK_KEY = "kasa-idle-minutes";
+const IDLE_LOCK_MS = DEFAULT_IDLE_MINUTES * 60 * 1000;
 const SESSION_KEEP_ALIVE_MS = 30 * 1000;
 const DB_NAME = "kasa-web-local-v2";
 let db, user, vault = { Entries: [], Groups: ["Kişisel", "Alışveriş", "Aile", "Sosyal medya"] };
-let keyParts = null, snapshot = null, currentId = null, currentView = "all", currentGroup = "", currentCategory = "", currentSort = "favorites", generatorMode = "random", clipboardTimer, clipboardNonce = 0, totpTimer = null, largeTypeSecret = "", toastTimer, idleTimer, keepAliveTimer, pairingTimer, pairingRequest = null, syncing = false, masterPassword = "", activeSecretKey = "", pendingSecretKey = "", emergencyKitDownloaded = false, secretKeyPromptResolver = null;
+let keyParts = null, snapshot = null, currentId = null, currentView = "all", currentGroup = "", currentCategory = "", currentSort = "favorites", generatorMode = "random", clipboardTimer, clipboardNonce = 0, totpTimer = null, largeTypeSecret = "", toastTimer, idleTimer, keepAliveTimer, pairingTimer, pairingRequest = null, syncing = false, masterPassword = "", activeSecretKey = "", pendingSecretKey = "", emergencyKitDownloaded = false, secretKeyPromptResolver = null, idleMinutes = DEFAULT_IDLE_MINUTES, serverIdleMinutes = DEFAULT_IDLE_MINUTES, lastActivityAt = 0;
 
 function b64(bytes) { let s = ""; for (const b of new Uint8Array(bytes)) s += String.fromCharCode(b); return btoa(s); }
 function un64(text, label = "Veri") { if (typeof text !== "string" || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(text)) throw new Error(`${label} Base64 biçiminde geçersiz.`); try { return Uint8Array.from(atob(text), c => c.charCodeAt(0)); } catch { throw new Error(`${label} Base64 biçiminde çözülemedi.`); } }
@@ -416,19 +419,82 @@ async function disableSecretKeyProtection() {
 function status(text, kind = "") { $("syncStatus").textContent = text; $("syncInfo").textContent = "● " + text; $("syncInfo").className = "sync-info " + kind; }
 function message(text, isError = true) { const el = $("loginMessage"); el.textContent = text; el.className = "message" + (isError ? " error" : ""); }
 function toast(text) { const el = $("toast"); el.textContent = text; el.classList.add("show"); clearTimeout(toastTimer); toastTimer = setTimeout(() => el.classList.remove("show"), 2400); }
-async function api(url, options = {}) { const response = await fetch(url, { credentials: "same-origin", cache: "no-store", ...options, headers: { ...(options.body ? { "Content-Type": "application/json" } : {}), ...(options.headers || {}) } }); let body = {}; try { body = await response.json(); } catch {} if (!response.ok) { const e = new Error(body.error || `İstek başarısız (${response.status}).`); e.status = response.status; e.body = body; throw e; } return body; }
-function resetIdleLock() { clearTimeout(idleTimer); if (user) idleTimer = setTimeout(() => logout(true), IDLE_LOCK_MS); }
-async function pingSession() {
+async function api(url, options = {}) {
+  if (typeof url !== "string" || !url.startsWith("/api/") || url.startsWith("//")) throw new Error("Geçersiz API adresi; dış istek engellendi.");
+  const response = await fetch(url, { credentials: "same-origin", cache: "no-store", ...options, headers: { ...(options.body ? { "Content-Type": "application/json" } : {}), ...(options.headers || {}) } });
+  let body = {};
+  try { body = await response.json(); } catch {}
+  if (!response.ok) { const e = new Error(body.error || `İstek başarısız (${response.status}).`); e.status = response.status; e.body = body; throw e; }
+  return body;
+}
+function loadIdleMinutes() {
+  try {
+    const saved = Number(localStorage.getItem(IDLE_LOCK_KEY));
+    return VALID_IDLE_MINUTES.includes(saved) ? saved : DEFAULT_IDLE_MINUTES;
+  } catch { return DEFAULT_IDLE_MINUTES; }
+}
+function effectiveIdleMinutes() {
+  return Math.max(1, Math.min(idleMinutes, serverIdleMinutes));
+}
+function effectiveIdleMs() {
+  return effectiveIdleMinutes() * 60 * 1000;
+}
+function syncIdleLockUi() {
+  const select = $("idleLockSelect");
+  const hint = $("idleLockHint");
+  if (select) {
+    select.value = String(idleMinutes);
+    for (const option of select.options) {
+      const val = Number(option.value);
+      option.disabled = val > serverIdleMinutes;
+    }
+  }
+  if (hint) {
+    const effective = effectiveIdleMinutes();
+    hint.textContent = `Etkin kilit süresi: ${effective} dk (sunucu üst sınırı: ${serverIdleMinutes} dk).`;
+  }
+}
+function setIdleMinutes(value) {
+  const parsed = Number(value);
+  if (!VALID_IDLE_MINUTES.includes(parsed)) return;
+  idleMinutes = Math.min(parsed, serverIdleMinutes);
+  try { localStorage.setItem(IDLE_LOCK_KEY, String(idleMinutes)); } catch {}
+  syncIdleLockUi();
+  if (user) resetIdleLock();
+  toast(`Otomatik kilit süresi ${effectiveIdleMinutes()} dakika olarak ayarlandı.`);
+}
+function checkIdleLock() {
+  if (!user || !lastActivityAt) return false;
+  if (Date.now() - lastActivityAt >= effectiveIdleMs()) {
+    logout(true);
+    return true;
+  }
+  return false;
+}
+function resetIdleLock() {
+  clearTimeout(idleTimer);
   if (!user) return;
-  try { await api("/api/session/ping", { method: "POST", body: "{}" }); }
-  catch (error) { if (error.status === 401) logout(true); }
+  lastActivityAt = Date.now();
+  idleTimer = setTimeout(() => { if (!checkIdleLock()) resetIdleLock(); }, effectiveIdleMs());
+}
+async function pingSession() {
+  if (!user || checkIdleLock()) return;
+  const isActive = (Date.now() - lastActivityAt) < (SESSION_KEEP_ALIVE_MS * 2);
+  try {
+    const result = await api("/api/session/ping", { method: "POST", body: JSON.stringify({ active: isActive }) });
+    if (Number.isInteger(result.idleMinutes) && result.idleMinutes >= 1) {
+      serverIdleMinutes = result.idleMinutes;
+      syncIdleLockUi();
+      if (checkIdleLock()) return;
+    }
+  } catch (error) { if (error.status === 401) logout(true); }
 }
 function startSessionKeepAlive() {
   clearInterval(keepAliveTimer);
   if (!user) return;
   keepAliveTimer = setInterval(pingSession, SESSION_KEEP_ALIVE_MS);
 }
-function showApp() { $("loginView").classList.add("hidden"); $("appView").classList.remove("hidden"); $("accountName").textContent = user.username; renderCategories(); renderGroups(); renderEntries(); resetIdleLock(); startSessionKeepAlive(); setTimeout(showConflictPrompt, 0); }
+function showApp() { $("loginView").classList.add("hidden"); $("appView").classList.remove("hidden"); $("accountName").textContent = user.username; renderCategories(); renderGroups(); renderEntries(); syncIdleLockUi(); resetIdleLock(); startSessionKeepAlive(); setTimeout(showConflictPrompt, 0); }
 async function showConflictPrompt() { if (!user) return; const remote = await getLocal("conflict:" + user.id); if (remote && !$("conflictDialog").open) $("conflictDialog").showModal(); }
 async function resolveConflict(useLocal) { const key = "conflict:" + user.id, remote = await getLocal(key); if (!remote || !snapshot) { $("conflictDialog").close(); return; } const local = snapshot; if (useLocal) { await putLocal("conflict-remote:" + user.id + ":" + remote.revision, remote); snapshot = { ...local, revision: remote.revision, pending: true, forcePush: true }; await putLocal(vaultKey(user.id), snapshot); await deleteLocal(key); $("conflictDialog").close(); status("Bu cihazdaki kopya seçildi · eşitleme bekliyor", "pending"); if (navigator.onLine) await syncNow(); } else { await putLocal("conflict-local:" + user.id + ":" + Date.now(), local); const opened = await decryptVaultWithSecretKeyPrompt(user.username, remote.payload, masterPassword, remote.salt); vault = opened.vault; snapshot = { salt: remote.salt, payload: remote.payload, revision: remote.revision, pending: false }; const upgraded = await upgradeLegacySnapshotIfNeeded(user.id, snapshot, masterPassword, opened.secretKey); if (upgraded.upgraded) snapshot = upgraded.snapshot; await putLocal(vaultKey(user.id), snapshot); await deleteLocal(key); $("conflictDialog").close(); renderGroups(); renderEntries(); showDetails(null); status(snapshot.pending ? "Eski kasa biçimi yükseltiliyor" : "Turso kopyası seçildi · revizyon " + remote.revision); if (snapshot.pending && navigator.onLine) await syncNow(); } }
 async function beginPairing() { const username = $("loginUser").value; if (!username) return; try { const device = await getOrCreateDeviceKey(username); const pairing = await api("/api/device/pair", { method: "POST", body: JSON.stringify({ username, deviceId: device.deviceId, publicKey: device.publicKey, deviceName: $("pairDeviceName").value.trim() || "Yeni tarayıcı" }) }); pairingRequest = { username, requestId: pairing.requestId, expiresAt: pairing.expiresAt }; $("pairingCode").textContent = pairing.code; $("pairingCodeBox").classList.remove("hidden"); $("pairingStatus").textContent = "Kodu onaylı cihazdaki Cihazlar ekranına gir. 10 dakika içinde onay bekleniyor…"; clearTimeout(pairingTimer); pollPairingStatus(); } catch (error) { $("pairingStatus").textContent = error.message; } }
@@ -526,10 +592,10 @@ async function recoverAccount(event) {
 }
 async function approvePairingCode() { const code = $("devicePairCode").value.trim(), password = $("deviceAdminPassword").value; if (!password) { $("deviceAdminMessage").textContent = "Onaylamak için ana parolanı gir."; return; } try { const result = await api("/api/device/approve", { method: "POST", body: JSON.stringify({ code, password }) }); $("deviceAdminMessage").textContent = result.deviceName + " onaylandı."; $("devicePairCode").value = ""; $("deviceAdminPassword").value = ""; await renderDeviceList(); } catch (error) { $("deviceAdminMessage").textContent = error.message; } }
 async function revokeApprovedDevice(deviceId, deviceName) { if (!confirm(`${deviceName} cihazının erişimi kaldırılsın mı?`)) return; const password = $("deviceAdminPassword").value; if (!password) { $("deviceAdminMessage").textContent = "İzin kaldırmak için ana parolanı gir."; return; } try { await api("/api/device/revoke", { method: "POST", body: JSON.stringify({ deviceId, password }) }); $("deviceAdminPassword").value = ""; $("deviceAdminMessage").textContent = "Cihaz izni kaldırıldı."; await renderDeviceList(); } catch (error) { $("deviceAdminMessage").textContent = error.message; } }
-function closeApp() { clearTimeout(idleTimer); clearInterval(keepAliveTimer); keepAliveTimer = null; clearTimeout(pairingTimer); pairingRequest = null; clearTimeout(clipboardTimer); clipboardNonce += 1; if (totpTimer) { clearInterval(totpTimer); totpTimer = null; } if (secretKeyPromptResolver) finishSecretKeyPrompt(null); largeTypeSecret = ""; activeSecretKey = ""; pendingSecretKey = ""; emergencyKitDownloaded = false; $("largeTypeValue").replaceChildren(); $("secretKeyValue").textContent = ""; $("promptSecretKeyInput").value = ""; $("secretKeyMessage").textContent = ""; $("secretKeyPromptMessage").textContent = ""; $("pairingCode").textContent = ""; $("pairingCodeBox").classList.add("hidden"); $("deviceAdminPassword").value = ""; $("deviceSetupCode").value = ""; if (window.kasaSyncTimer) clearInterval(window.kasaSyncTimer); for (const id of ["editorDialog", "generatorDialog", "largeTypeDialog", "entryHistoryDialog", "sessionsDialog", "conflictDialog", "devicesDialog", "passwordChangeDialog", "recoveryDialog", "historyDialog", "secretKeyDialog", "secretKeyPromptDialog"]) if ($(id).open) $(id).close(); $("passwordChangeForm").reset(); $("recoveryForm").reset(); $("entryForm").reset(); $("password").type = "password"; $("toggleEditorPassword").textContent = "Göster"; $("editorStrength").classList.add("hidden"); $("generatedPassword").value = ""; $("searchInput").value = ""; $("clearSearch").classList.add("hidden"); $("emptyTrash").classList.add("hidden"); $("watchtowerBadge").classList.add("hidden"); $("sortSelect").value = "favorites"; $("accountName").textContent = ""; $("syncStatus").textContent = "Kilitli"; $("entries").replaceChildren(); $("groupList").replaceChildren(); $("categoryList").replaceChildren(); $("sessionList").replaceChildren(); $("auditList").replaceChildren(); $("entryHistoryList").replaceChildren(); const details = $("details"), empty = document.createElement("div"); empty.className = "empty-details"; empty.textContent = "Bir kayıt seç veya yeni kayıt oluştur."; details.replaceChildren(empty); user = null; keyParts = null; snapshot = null; currentId = null; currentView = "all"; currentGroup = ""; currentCategory = ""; currentSort = "favorites"; masterPassword = ""; vault = { Entries: [], Groups: ["Kişisel"] }; $("appView").classList.add("hidden"); $("loginView").classList.remove("hidden"); $("loginPassword").value = ""; $("loginPassword").focus(); }
+function closeApp() { clearTimeout(idleTimer); clearInterval(keepAliveTimer); keepAliveTimer = null; lastActivityAt = 0; clearTimeout(pairingTimer); pairingRequest = null; clearTimeout(clipboardTimer); clipboardNonce += 1; if (totpTimer) { clearInterval(totpTimer); totpTimer = null; } if (secretKeyPromptResolver) finishSecretKeyPrompt(null); largeTypeSecret = ""; activeSecretKey = ""; pendingSecretKey = ""; emergencyKitDownloaded = false; $("largeTypeValue").replaceChildren(); $("secretKeyValue").textContent = ""; $("promptSecretKeyInput").value = ""; $("secretKeyMessage").textContent = ""; $("secretKeyPromptMessage").textContent = ""; $("pairingCode").textContent = ""; $("pairingCodeBox").classList.add("hidden"); $("deviceAdminPassword").value = ""; $("deviceSetupCode").value = ""; if (window.kasaSyncTimer) clearInterval(window.kasaSyncTimer); for (const id of ["editorDialog", "generatorDialog", "largeTypeDialog", "entryHistoryDialog", "sessionsDialog", "conflictDialog", "devicesDialog", "passwordChangeDialog", "recoveryDialog", "historyDialog", "secretKeyDialog", "secretKeyPromptDialog"]) if ($(id).open) $(id).close(); $("passwordChangeForm").reset(); $("recoveryForm").reset(); $("entryForm").reset(); $("password").type = "password"; $("toggleEditorPassword").textContent = "Göster"; $("editorStrength").classList.add("hidden"); $("generatedPassword").value = ""; $("searchInput").value = ""; $("clearSearch").classList.add("hidden"); $("emptyTrash").classList.add("hidden"); $("watchtowerBadge").classList.add("hidden"); $("sortSelect").value = "favorites"; $("accountName").textContent = ""; $("syncStatus").textContent = "Kilitli"; $("entries").replaceChildren(); $("groupList").replaceChildren(); $("categoryList").replaceChildren(); $("sessionList").replaceChildren(); $("auditList").replaceChildren(); $("entryHistoryList").replaceChildren(); const details = $("details"), empty = document.createElement("div"); empty.className = "empty-details"; empty.textContent = "Bir kayıt seç veya yeni kayıt oluştur."; details.replaceChildren(empty); user = null; keyParts = null; snapshot = null; currentId = null; currentView = "all"; currentGroup = ""; currentCategory = ""; currentSort = "favorites"; masterPassword = ""; vault = { Entries: [], Groups: ["Kişisel"] }; $("appView").classList.add("hidden"); $("loginView").classList.remove("hidden"); $("loginPassword").value = ""; $("loginPassword").focus(); }
 async function localOfflineLogin(username, password) { const cachedUser = await getLocal("user:" + username); if (!cachedUser) throw new Error("Bu cihazda çevrimdışı kasa bulunmuyor. İlk bağlantı için internet gerekir."); const offlineIterations = Number.isInteger(cachedUser.authIterations) && cachedUser.authIterations >= MIN_V2_ITERATIONS ? cachedUser.authIterations : ITERATIONS; const verifier = await derive(password, un64(cachedUser.authSalt, "Yerel parola doğrulama tuzu"), offlineIterations, 256); if (b64(verifier) !== cachedUser.authVerifier) throw new Error("Kullanıcı adı veya parola hatalı."); user = { username, id: cachedUser.userId }; masterPassword = password; const saved = await getLocal(vaultKey(user.id)); if (!saved) throw new Error("Bu cihazda açılabilecek kasa bulunmuyor."); snapshot = saved; const opened = await decryptVaultWithSecretKeyPrompt(username, saved.payload, password, saved.salt); vault = opened.vault; const upgraded = await upgradeLegacySnapshotIfNeeded(user.id, saved, password, opened.secretKey); if (upgraded.upgraded) { snapshot = upgraded.snapshot; await putLocal(vaultKey(user.id), snapshot); } showApp(); status(snapshot.pending ? "Çevrimdışı · eşitleme bekliyor" : "Çevrimdışı · yerel kasa", "pending"); startSyncLoop(); }
 async function cacheOfflineVerifier(password) { const profileSalt = randomBytes(16); const authVerifier = await derive(password, profileSalt, ITERATIONS, 256); await putLocal("user:" + user.username, { userId: user.id, authSalt: b64(profileSalt), authVerifier: b64(authVerifier), authIterations: ITERATIONS }); }
-async function onlineLogin(username, password) { const device = await getLocal(deviceKeyName(username)); if (!device?.privateKey) { const e = new Error("Bu tarayıcı henüz cihaz olarak onaylanmadı."); e.code = "DEVICE_UNAPPROVED"; throw e; } const proof = await signedDeviceChallenge(username, device, "login"); const result = await api("/api/login", { method: "POST", body: JSON.stringify({ username, password, deviceId: device.deviceId, challengeId: proof.challengeId, signature: proof.signature }) }); user = { username: result.username, id: result.userId }; masterPassword = password; await cacheOfflineVerifier(password); const local = await getLocal(vaultKey(user.id)); let remote;
+async function onlineLogin(username, password) { const device = await getLocal(deviceKeyName(username)); if (!device?.privateKey) { const e = new Error("Bu tarayıcı henüz cihaz olarak onaylanmadı."); e.code = "DEVICE_UNAPPROVED"; throw e; } const proof = await signedDeviceChallenge(username, device, "login"); const result = await api("/api/login", { method: "POST", body: JSON.stringify({ username, password, deviceId: device.deviceId, challengeId: proof.challengeId, signature: proof.signature }) }); if (Number.isInteger(result.idleMinutes) && result.idleMinutes >= 1) serverIdleMinutes = result.idleMinutes; user = { username: result.username, id: result.userId }; masterPassword = password; await cacheOfflineVerifier(password); const local = await getLocal(vaultKey(user.id)); let remote;
   try { remote = (await api("/api/vault")).vault; } catch (err) { if (local) { snapshot = local; const opened = await decryptVaultWithSecretKeyPrompt(username, local.payload, password, local.salt); vault = opened.vault; showApp(); status("Turso erişilemiyor · yerel veri korundu", "pending"); startSyncLoop(); return; } throw err; }
   if (remote && local && local.pending) {
     snapshot = local; const opened = await decryptVaultWithSecretKeyPrompt(username, local.payload, password, local.salt); vault = opened.vault; const upgraded = await upgradeLegacySnapshotIfNeeded(user.id, local, password, opened.secretKey); if (upgraded.upgraded) { snapshot = upgraded.snapshot; await putLocal(vaultKey(user.id), snapshot); } showApp();
@@ -605,7 +671,7 @@ async function changeMasterPassword(event) {
 }
 async function doLogin(event) { event.preventDefault(); const name = $("loginUser").value, password = $("loginPassword").value; if (!password) return; const device = await getLocal(deviceKeyName(name)); if (!device?.privateKey) { message("Bu tarayıcı onaylı değil. Yeni cihazı eşleştir veya ilk cihaz kurulumunu yap."); return; } $("loginForm").querySelector("button[type=submit]").disabled = true; message("Cihaz doğrulanıyor…", false); try { await onlineLogin(name, password); $("loginPassword").value = ""; } catch (e) { if (e.status === 401 || e.status === 429 || e.code === "DEVICE_UNAPPROVED") { message(e.message); } else { try { await localOfflineLogin(name, password); $("loginPassword").value = ""; } catch (offlineError) { message(navigator.onLine ? e.message : offlineError.message); } } } finally { $("loginForm").querySelector("button[type=submit]").disabled = false; } }
 async function persistVault() { if (!masterPassword) throw new Error("Oturum anahtarı yok; yeniden giriş yap."); const payload = await encryptVault(masterPassword, snapshot.salt); await verifyPayloadWithCurrentKeys(payload, vault, snapshot.salt); snapshot = { salt: snapshot.salt, payload, revision: snapshot.revision, pending: true }; await putLocal(vaultKey(user.id), snapshot); status("Yerel kayıt kaydedildi · eşitleme bekliyor", "pending"); renderEntries(); if (navigator.onLine) await syncNow(); }
-async function syncNow() { if (!user || !snapshot || syncing || !navigator.onLine) return; syncing = true; try { const result = await api("/api/vault"); if (result.userId !== user.id) { logout(); message("Sunucu oturumu bu hesapla uyuşmuyor. Yeniden giriş yap."); return; } const remote = result.vault;
+async function syncNow() { if (!user || !snapshot || syncing || !navigator.onLine || checkIdleLock()) return; syncing = true; try { const result = await api("/api/vault"); if (result.userId !== user.id) { logout(); message("Sunucu oturumu bu hesapla uyuşmuyor. Yeniden giriş yap."); return; } const remote = result.vault;
     if (!remote) { const write = await api("/api/vault", { method: "PUT", body: JSON.stringify({ salt: snapshot.salt, payload: snapshot.payload, expectedRevision: 0 }) }); snapshot = { ...snapshot, revision: write.current.revision, pending: false }; await putLocal(vaultKey(user.id), snapshot); status("Turso doğrulandı · revizyon " + snapshot.revision); return; }
     if (snapshot.pending) {
       if (snapshot.forcePush) { const pushed = await api("/api/vault", { method: "PUT", body: JSON.stringify({ salt: snapshot.salt, payload: snapshot.payload, expectedRevision: snapshot.revision }) }); const next = { ...snapshot, revision: pushed.current.revision, pending: false }; delete next.forcePush; snapshot = next; await putLocal(vaultKey(user.id), snapshot); status("Bu cihazdaki kopya Turso’ya yazıldı · revizyon " + snapshot.revision); return; }
@@ -1817,6 +1883,7 @@ async function saveEntry(event) {
 }
 
 async function openSessionsManager() {
+  syncIdleLockUi();
   $("sessionsMessage").textContent = "";
   const sList = $("sessionList");
   const aList = $("auditList");
@@ -1967,7 +2034,7 @@ function generate() {
 
 async function addGroup() { const name = prompt("Yeni grup adı:"); if (!name?.trim()) return; if (vault.Groups.some(g => g.toLocaleLowerCase("tr-TR") === name.trim().toLocaleLowerCase("tr-TR"))) { toast("Bu grup zaten var."); return; } vault.Groups.push(name.trim()); await persistVault(); renderGroups(); }
 async function removeGroup() { if (!currentGroup) { toast("Önce silmek istediğin grubu seç."); return; } if (vault.Groups.length < 2) { toast("En az bir grup kalmalı."); return; } const replacement = vault.Groups.find(g => g !== currentGroup); if (!confirm(`“${currentGroup}” grubu silinsin mi? İçindeki kayıtlar “${replacement}” grubuna taşınacak.`)) return; vault.Entries.forEach(e => { if (e.Group === currentGroup) e.Group = replacement; }); vault.Groups = vault.Groups.filter(g => g !== currentGroup); currentGroup = replacement; await persistVault(); renderGroups(); }
-function logout(inactive = false) { const request = api("/api/logout", { method: "POST", body: "{}" }).catch(() => {}); sessionStorage.removeItem("kasa-session-password"); closeApp(); if (inactive) message("Kasa 10 dakika işlem yapılmadığı için kilitlendi.", false); return request; }
+function logout(inactive = false) { const mins = effectiveIdleMinutes(); const request = api("/api/logout", { method: "POST", body: "{}" }).catch(() => {}); sessionStorage.removeItem("kasa-session-password"); closeApp(); if (inactive) message(`Kasa ${mins} dakika işlem yapılmadığı için kilitlendi.`, false); return request; }
 function hasOpenDialog() { return Array.from(document.querySelectorAll("dialog")).some(d => d.open); }
 function wireShortcuts() {
   document.addEventListener("keydown", event => {
@@ -1996,11 +2063,12 @@ function wire() {
   $("deviceManagement").onclick = openDeviceManager;
   $("sessionManagement").onclick = openSessionsManager;
   $("closeSessions").onclick = () => $("sessionsDialog").close();
+  $("idleLockSelect").onchange = () => setIdleMinutes($("idleLockSelect").value);
   $("closeEntryHistory").onclick = () => $("entryHistoryDialog").close();
   $("closeDevices").onclick = () => { $("deviceAdminPassword").value = ""; $("devicesDialog").close(); };
   $("approveDevice").onclick = approvePairingCode;
   for (const eventName of ["pointerdown", "keydown", "input", "touchstart"]) document.addEventListener(eventName, resetIdleLock, { passive: true });
-  document.addEventListener("visibilitychange", () => { if (!document.hidden && user) pingSession(); });
+  document.addEventListener("visibilitychange", () => { if (!document.hidden && user && !checkIdleLock()) pingSession(); });
   $("chooseLater").onclick = () => $("conflictDialog").close();
   $("chooseLocal").onclick = () => resolveConflict(true);
   $("chooseRemote").onclick = () => resolveConflict(false);
@@ -2064,5 +2132,5 @@ function wireResilience() {
   $("closeSecretKeyPrompt").onclick = $("cancelSecretKeyPrompt").onclick = () => finishSecretKeyPrompt(null);
   $("secretKeyPromptDialog").addEventListener("cancel", event => { event.preventDefault(); finishSecretKeyPrompt(null); });
 }
-async function init() { try { await openDb(); } catch { message("Bu tarayıcı yerel şifreli depolamayı açamadı."); } wire(); wirePasswordChange(); wireResilience(); if ("serviceWorker" in navigator && location.protocol === "https:") navigator.serviceWorker.register("/sw.js").catch(() => {}); }
+async function init() { idleMinutes = loadIdleMinutes(); syncIdleLockUi(); try { await openDb(); } catch { message("Bu tarayıcı yerel şifreli depolamayı açamadı."); } wire(); wirePasswordChange(); wireResilience(); if ("serviceWorker" in navigator && location.protocol === "https:") navigator.serviceWorker.register("/sw.js").catch(() => {}); }
 init();

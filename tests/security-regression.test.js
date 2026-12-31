@@ -77,5 +77,5 @@ test("server exposes mutation blocks that require origin checks", async t => {
     body: "{}"
   });
   assert.equal(response.status, 403);
-  assert.equal(response.headers.get("cache-control"), "no-store");
+  assert.equal(response.headers.get("cache-control"), "no-store, private");
 });

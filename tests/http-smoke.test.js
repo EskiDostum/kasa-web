@@ -18,7 +18,9 @@ test("health endpoint is available and does not cache", async t => {
   const response = await fetch(base + "/api/health");
   assert.equal(response.status, 200);
   assert.deepEqual(await response.json(), { ok: true });
-  assert.equal(response.headers.get("cache-control"), "no-store");
+  assert.equal(response.headers.get("cache-control"), "no-store, private");
+  assert.equal(response.headers.get("pragma"), "no-cache");
+  assert.equal(response.headers.get("vary"), "Origin, Cookie");
   assert.equal(response.headers.get("x-content-type-options"), "nosniff");
 });
 
@@ -48,7 +50,7 @@ test("unknown API routes return 404 without caching", async t => {
   const base = await startServer(t);
   const response = await fetch(base + "/api/does-not-exist");
   assert.equal(response.status, 404);
-  assert.equal(response.headers.get("cache-control"), "no-store");
+  assert.equal(response.headers.get("cache-control"), "no-store, private");
 });
 
 test("oversized challenge JSON is rejected with 413", async t => {

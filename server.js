@@ -13,8 +13,14 @@ const PORT = Number(process.env.PORT || 8787);
 const HOST = process.env.HOST || (process.env.NODE_ENV === "production" ? "0.0.0.0" : "127.0.0.1");
 const PUBLIC_ORIGIN = new URL(process.env.APP_ORIGIN || process.env.RENDER_EXTERNAL_URL || `http://localhost:${PORT}`).origin;
 const SESSION_SECRET = process.env.SESSION_SECRET || "";
-const SESSION_MS = 8 * 60 * 60 * 1000;
-const ABSOLUTE_SESSION_MS = 12 * 60 * 60 * 1000;
+function parseBoundedMinutes(raw, fallback, min, max) {
+  const n = Number(raw);
+  return Number.isInteger(n) && n >= min && n <= max ? n : fallback;
+}
+const SESSION_IDLE_MINUTES = parseBoundedMinutes(process.env.SESSION_IDLE_MINUTES, 15, 1, 60);
+const SESSION_MAX_MINUTES = parseBoundedMinutes(process.env.SESSION_MAX_MINUTES, 480, SESSION_IDLE_MINUTES, 720);
+const SESSION_MS = SESSION_IDLE_MINUTES * 60 * 1000;
+const ABSOLUTE_SESSION_MS = SESSION_MAX_MINUTES * 60 * 1000;
 const MAX_SESSIONS = 256;
 const MAX_LOGIN_FAILURES = 2048;
 const KDF_ITERATIONS = 600000;
@@ -32,17 +38,21 @@ const users = {
 function send(res, status, body, headers = {}) {
   const data = Buffer.from(JSON.stringify(body));
   const security = securityHeaders();
-  res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Content-Length": data.length, "Cache-Control": "no-store", ...security, ...headers });
+  res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Content-Length": data.length, "Cache-Control": "no-store, private", "Pragma": "no-cache", "Vary": "Origin, Cookie", ...security, ...headers });
   res.end(data);
 }
 function securityHeaders() {
-  const headers = { "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", "X-Frame-Options": "DENY", "Cross-Origin-Opener-Policy": "same-origin", "Cross-Origin-Resource-Policy": "same-origin", "Permissions-Policy": "camera=(), microphone=(), geolocation=(), usb=()", "Content-Security-Policy": "default-src 'self'; connect-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; manifest-src 'self'" };
+  const headers = { "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", "X-Frame-Options": "DENY", "Cross-Origin-Opener-Policy": "same-origin", "Cross-Origin-Resource-Policy": "same-origin", "Cross-Origin-Embedder-Policy": "require-corp", "Permissions-Policy": "camera=(), microphone=(), geolocation=(), usb=()", "Content-Security-Policy": "default-src 'self'; connect-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; manifest-src 'self'" };
   if (PUBLIC_ORIGIN.startsWith("https://")) headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains";
   return headers;
 }
 function sessionCookieName() { return PUBLIC_ORIGIN.startsWith("https://") ? "__Host-kasa_sid" : "kasa_sid"; }
 function cookie(req, name) { const part = (req.headers.cookie || "").split(";").map(x => x.trim()).find(x => x.startsWith(name + "=")); if (!part) return ""; try { return decodeURIComponent(part.slice(name.length + 1)); } catch { return ""; } }
-function cookieFlags(maxAge = SESSION_MS) { return `Path=/; HttpOnly; SameSite=Strict; Max-Age=${Math.floor(maxAge / 1000)}${PUBLIC_ORIGIN.startsWith("https://") ? "; Secure" : ""}`; }
+function cookieFlags(maxAge = SESSION_MS) {
+  const secs = Math.max(0, Math.floor(maxAge / 1000));
+  const expiry = secs === 0 ? "; Expires=Thu, 01 Jan 1970 00:00:00 GMT" : "";
+  return `Path=/; HttpOnly; SameSite=Strict; Max-Age=${secs}${expiry}${PUBLIC_ORIGIN.startsWith("https://") ? "; Secure" : ""}`;
+}
 function checkOrigin(req) { const origin = req.headers.origin; const site = req.headers["sec-fetch-site"]; return !!origin && origin === PUBLIC_ORIGIN && (!site || site === "same-origin" || site === "none"); }
 function clientAddress(req) {
   return req.socket.remoteAddress || "unknown";
@@ -124,7 +134,8 @@ function createPasswordHash(password) {
   }));
 }
 const DUMMY_PASSWORD_HASH = "pbkdf2-sha256$600000$AAAAAAAAAAAAAAAAAAAAAA==$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
-async function authorized(req) {
+async function authorized(req, options = {}) {
+  const touch = options.touch !== false;
   const packed = cookie(req, sessionCookieName()).split(".");
   if (packed.length !== 2) return null;
   const [sid, signature] = packed;
@@ -147,12 +158,24 @@ async function authorized(req) {
       } catch {}
     }
   }
-  if (!session || session.expires < now || (session.absoluteExpires ?? session.createdAt + ABSOLUTE_SESSION_MS) < now) { sessions.delete(sid); return null; }
-  session.expires = Math.min(now + SESSION_MS, session.absoluteExpires ?? session.createdAt + ABSOLUTE_SESSION_MS);
-  if (session.userId) {
-    const account = Object.values(users).find(value => value.id === session.userId);
-    if (account?.url && account?.token) {
-      try { await sql(account, "UPDATE kasa_sessions SET expires_at=? WHERE sid=?", [arg("integer", session.expires), arg("text", sid)]); } catch {}
+  const absoluteExpires = session ? (session.absoluteExpires ?? session.createdAt + ABSOLUTE_SESSION_MS) : 0;
+  if (!session || session.expires < now || absoluteExpires < now) {
+    sessions.delete(sid);
+    if (session?.userId) {
+      const account = Object.values(users).find(value => value.id === session.userId);
+      if (account?.url && account?.token) {
+        try { await sql(account, "DELETE FROM kasa_sessions WHERE sid=?", [arg("text", sid)]); } catch {}
+      }
+    }
+    return null;
+  }
+  if (touch) {
+    session.expires = Math.min(now + SESSION_MS, absoluteExpires);
+    if (session.userId) {
+      const account = Object.values(users).find(value => value.id === session.userId);
+      if (account?.url && account?.token) {
+        try { await sql(account, "UPDATE kasa_sessions SET expires_at=? WHERE sid=?", [arg("integer", session.expires), arg("text", sid)]); } catch {}
+      }
     }
   }
   return session;
@@ -542,21 +565,32 @@ const server = http.createServer(async (req, res) => {
       sessions.set(sid, session);
       try { await sql(user, "INSERT INTO kasa_sessions(sid,user_id,username,device_id,created_at,expires_at,absolute_expires_at) VALUES(?,?,?,?,?,?,?)", [arg("text", sid), arg("text", user.id), arg("text", username), arg("text", body.deviceId), arg("integer", now), arg("integer", session.expires), arg("integer", absoluteExpires)]); } catch {}
       const signature = crypto.createHmac("sha256", SESSION_SECRET).update(sid).digest("base64url");
-      return send(res, 200, { username, userId: user.id }, { "Set-Cookie": `${sessionCookieName()}=${encodeURIComponent(sid + "." + signature)}; ${cookieFlags()}` });
+      return send(res, 200, { username, userId: user.id, idleMinutes: SESSION_IDLE_MINUTES, maxMinutes: SESSION_MAX_MINUTES }, { "Set-Cookie": `${sessionCookieName()}=${encodeURIComponent(sid + "." + signature)}; ${cookieFlags()}` });
     }
     if (req.method === "POST" && url.pathname === "/api/logout") {
-      const auth = await authorized(req);
+      const auth = await authorized(req, { touch: false });
       if (auth) {
         sessions.forEach((v, k) => { if (v === auth) sessions.delete(k); });
         try { await sql(users[auth.username], "DELETE FROM kasa_sessions WHERE sid=?", [arg("text", cookie(req, sessionCookieName()).split(".")[0])]); } catch {}
       }
       return send(res, 200, { ok: true }, { "Set-Cookie": `${sessionCookieName()}=; ${cookieFlags(0)}` });
     }
-    const auth = await authorized(req);
     if (req.method === "POST" && url.pathname === "/api/session/ping") {
-      if (!auth) return send(res, 401, { error: "Oturum açılmalı." });
-      return send(res, 200, { ok: true });
+      const body = await bodyJson(req, 1024).catch(() => ({}));
+      const isActive = body?.active === true;
+      const pingAuth = await authorized(req, { touch: isActive });
+      if (!pingAuth) return send(res, 401, { error: "Oturum açılmalı." }, { "Set-Cookie": `${sessionCookieName()}=; ${cookieFlags(0)}` });
+      const extraHeaders = {};
+      if (isActive) {
+        const packedCookie = cookie(req, sessionCookieName());
+        if (packedCookie) {
+          const remainingMs = Math.min(SESSION_MS, (pingAuth.absoluteExpires ?? pingAuth.createdAt + ABSOLUTE_SESSION_MS) - Date.now());
+          extraHeaders["Set-Cookie"] = `${sessionCookieName()}=${encodeURIComponent(packedCookie)}; ${cookieFlags(remainingMs)}`;
+        }
+      }
+      return send(res, 200, { ok: true, idleMinutes: SESSION_IDLE_MINUTES, maxMinutes: SESSION_MAX_MINUTES, expiresAt: pingAuth.expires }, extraHeaders);
     }
+    const auth = await authorized(req);
     if (req.method === "POST" && url.pathname === "/api/password/change") {
       if (!auth) return send(res, 401, { error: "Oturum açılmalı." });
       const body = await bodyJson(req), account = users[auth.username];
@@ -754,4 +788,4 @@ if (require.main === module) {
   validateRuntimeConfig();
   server.listen(PORT, HOST, () => console.log(`Kasa Web API listening on ${HOST}:${PORT}`));
 }
-module.exports = { server, verifyPassword, parsePasswordHash, createPasswordHash, getAccountPasswordHash, canRestoreHistorySnapshot, fetchHistorySnapshot, rotateVaultPassword, writeVault, validateVaultPayload, tursoEndpoint, checkOrigin, validateRuntimeConfig, securityHeaders, cookieFlags, secretMatches, issueDeviceChallenge, consumeDeviceChallenge, sessionFingerprint };
+module.exports = { server, verifyPassword, parsePasswordHash, createPasswordHash, getAccountPasswordHash, canRestoreHistorySnapshot, fetchHistorySnapshot, rotateVaultPassword, writeVault, validateVaultPayload, tursoEndpoint, checkOrigin, validateRuntimeConfig, securityHeaders, cookieFlags, secretMatches, issueDeviceChallenge, consumeDeviceChallenge, sessionFingerprint, SESSION_IDLE_MINUTES, SESSION_MAX_MINUTES, SESSION_MS, ABSOLUTE_SESSION_MS };
