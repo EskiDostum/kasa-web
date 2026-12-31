@@ -1068,7 +1068,7 @@ async function syncNow() { if (!user || !snapshot || syncing || !navigator.onLin
     if (snapshot.pending) {
       if (snapshot.forcePush) { const pushed = await api("/api/vault", { method: "PUT", body: JSON.stringify({ salt: snapshot.salt, payload: snapshot.payload, expectedRevision: snapshot.revision }) }); const next = { ...snapshot, revision: pushed.current.revision, pending: false }; delete next.forcePush; snapshot = next; await putLocal(vaultKey(user.id), snapshot); await recordSecurityState(user.id, snapshot); status("Bu cihazdaki kopya Turso’ya yazıldı · revizyon " + snapshot.revision); return; }
       if (remote.revision === snapshot.revision && remote.salt === snapshot.salt && remote.payload === snapshot.payload) { snapshot = { ...snapshot, pending: false }; await putLocal(vaultKey(user.id), snapshot); await recordSecurityState(user.id, remote); status("Turso doğrulandı · revizyon " + remote.revision); return; }
-      if (remote.revision !== snapshot.revision || remote.salt !== snapshot.salt || remote.payload !== snapshot.payload) { await putLocal("conflict:" + user.id, remote); status("Eşitleme çakışması · yerel veri korundu", "conflict"); toast("Bulut kopyası çakışma kaydı olarak saklandı."); setTimeout(showConflictPrompt, 0); return; }
+      if (remote.revision !== snapshot.revision) { await putLocal("conflict:" + user.id, remote); status("Eşitleme çakışması · yerel veri korundu", "conflict"); toast("Bulut kopyası çakışma kaydı olarak saklandı."); setTimeout(showConflictPrompt, 0); return; }
       const pushed = await api("/api/vault", { method: "PUT", body: JSON.stringify({ salt: snapshot.salt, payload: snapshot.payload, expectedRevision: snapshot.revision }) }); snapshot = { ...snapshot, revision: pushed.current.revision, pending: false }; await putLocal(vaultKey(user.id), snapshot); await recordSecurityState(user.id, snapshot); status("Turso yazımı doğrulandı · revizyon " + snapshot.revision); return;
     }
     const downgradeWarning = await detectSecurityDowngrade(user.id, remote);
@@ -1076,7 +1076,12 @@ async function syncNow() { if (!user || !snapshot || syncing || !navigator.onLin
     if (remote.revision > snapshot.revision) { const opened = await decryptVaultWithSecretKeyPrompt(user.username, remote.payload, masterPassword, remote.salt); vault = opened.vault; snapshot = { salt: remote.salt, payload: remote.payload, revision: remote.revision, pending: false }; const upgraded = await upgradeLegacySnapshotIfNeeded(user.id, snapshot, masterPassword, opened.secretKey); if (upgraded.upgraded) snapshot = upgraded.snapshot; await putLocal(vaultKey(user.id), snapshot); if (!snapshot.pending) await recordSecurityState(user.id, remote); renderGroups(); renderEntries(); showDetails(null); status(snapshot.pending ? "Eski kasa biçimi yükseltiliyor" : "Turso’dan güncellendi · revizyon " + remote.revision); if (snapshot.pending) setTimeout(syncNow, 100); }
     else if (remote.revision === snapshot.revision && remote.payload === snapshot.payload) { await recordSecurityState(user.id, remote); status("Turso doğrulandı · revizyon " + remote.revision); }
     else if (remote.revision < snapshot.revision) { await putLocal("conflict:" + user.id, remote); status("Turso eski sürüm döndürdü · yerel veri korundu", "conflict"); setTimeout(showConflictPrompt, 0); }
-  } catch (e) { if (e.status === 401) { logout(); message("Oturum sona erdi veya bu cihazın izni kaldırıldı. Yeniden giriş yap."); } else status(navigator.onLine ? "Eşitleme hatası · yerel veri korundu" : "Çevrimdışı · eşitleme bekliyor", "pending"); } finally { syncing = false; } }
+  } catch (e) {
+    if (e.status === 401) { logout(); message("Oturum sona erdi veya bu cihazın izni kaldırıldı. Yeniden giriş yap."); }
+    else if (e.status === 409 && e.body?.conflict && e.body?.current) { await putLocal("conflict:" + user.id, e.body.current); status("Eşitleme çakışması · yerel veri korundu", "conflict"); toast("Bulut kopyası bu sırada değişti. İkisi de korundu."); setTimeout(showConflictPrompt, 0); }
+    else if (e.status === 409) { status(e.message, "conflict"); toast(e.message); }
+    else status(navigator.onLine ? "Eşitleme hatası · yerel veri korundu" : "Çevrimdışı · eşitleme bekliyor", "pending");
+  } finally { syncing = false; } }
 function startSyncLoop() { if (window.kasaSyncTimer) clearInterval(window.kasaSyncTimer); window.kasaSyncTimer = setInterval(syncNow, 30000); }
 const PASSPHRASE_WORDS = [
   "ada", "agac", "akil", "alan", "alev", "altin", "anlam", "aras", "arma", "aslan",
