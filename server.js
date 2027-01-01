@@ -43,6 +43,8 @@ const MAX_SESSIONS = 384;
 const MAX_SESSIONS_PER_USER = 10;
 const MAX_PASSKEY_CHALLENGES_PER_USER = 64;
 const MAX_PASSKEYS_PER_USER = 10;
+const MAX_DEVICE_CHALLENGES_PER_USER = 64;
+const MAX_DEVICES_PER_USER = 25;
 const MAX_LOGIN_FAILURES = 2048;
 const sessions = new Map();
 const loginFailures = new Map();
@@ -175,6 +177,7 @@ async function listPasskeys(user) {
 }
 const DUMMY_PASSWORD_HASH = "pbkdf2-sha256$600000$AAAAAAAAAAAAAAAAAAAAAA==$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
 async function authorized(req, options = {}) {
+  if (!SESSION_SECRET || Buffer.byteLength(SESSION_SECRET, "utf8") < 32) return null;
   const touch = options.touch !== false;
   const packed = cookie(req, sessionCookieName()).split(".");
   if (packed.length !== 2) return null;
@@ -195,6 +198,7 @@ async function authorized(req, options = {}) {
           const rowUsername = cell(row[1]);
           if (rowUserId !== account.id || rowUsername !== accountName) continue;
           session = { username: rowUsername, userId: rowUserId, deviceId: cell(row[2]), createdAt: Number(cell(row[3])), expires: Number(cell(row[4])), absoluteExpires: Number(cell(row[5])) };
+          while (sessions.size >= MAX_SESSIONS) sessions.delete(sessions.keys().next().value);
           sessions.set(sid, session);
           break;
         }
@@ -353,6 +357,8 @@ function secretMatches(expected, submitted) {
 function issueDeviceChallenge(username, deviceId, purpose) {
   const now = Date.now();
   for (const [id, item] of deviceChallenges) if (item.expiresAt < now) deviceChallenges.delete(id);
+  const perUser = [...deviceChallenges.entries()].filter(([, item]) => item.username === username);
+  while (perUser.length >= MAX_DEVICE_CHALLENGES_PER_USER) { const [oldId] = perUser.shift(); deviceChallenges.delete(oldId); }
   while (deviceChallenges.size >= 1024) deviceChallenges.delete(deviceChallenges.keys().next().value);
   const id = crypto.randomBytes(24).toString("base64url"), challenge = crypto.randomBytes(32).toString("base64url");
   deviceChallenges.set(id, { username, deviceId, purpose, challenge, expiresAt: now + 2 * 60 * 1000 });
@@ -445,7 +451,11 @@ async function revokeSessionByFingerprint(user, currentSid, fingerprint) {
   }
   if (!targetSid) return false;
   sessions.delete(targetSid);
-  try { await sql(user, "DELETE FROM kasa_sessions WHERE user_id=? AND sid=?", [arg("text", user.id), arg("text", targetSid)]); } catch {}
+  try {
+    await sql(user, "DELETE FROM kasa_sessions WHERE user_id=? AND sid=?", [arg("text", user.id), arg("text", targetSid)]);
+  } catch (err) {
+    console.error(`[kasa-api] revokeSessionByFingerprint db-delete-failed user=${user.id} detail=${String(err?.logDetail || err?.message || "").slice(0, 120)}`);
+  }
   return true;
 }
 async function fetchAuditEvents(user) {
@@ -646,7 +656,9 @@ function staticFile(res, pathname) {
   return true;
 }
 const server = http.createServer(async (req, res) => {
-  const url = new URL(req.url, "http://localhost");
+  let url;
+  try { url = new URL(req.url || "/", "http://localhost"); }
+  catch { return send(res, 400, { error: "Geçersiz istek adresi." }); }
   if (req.method === "GET" && staticFile(res, url.pathname)) return;
   if (url.pathname.startsWith("/api/") && req.method !== "GET" && !checkOrigin(req)) return send(res, 403, { error: "İstek kaynağı reddedildi." });
   try {
@@ -1023,6 +1035,7 @@ const server = http.createServer(async (req, res) => {
         return send(res, 400, { error: "Eşleştirme kodu geçersiz veya süresi dolmuş." });
       }
       await clearActionFailure(account, bucket);
+      if (await deviceCount(account) >= MAX_DEVICES_PER_USER) return send(res, 409, { error: `En fazla ${MAX_DEVICES_PER_USER} onaylı cihaz eklenebilir.` });
       if (!await saveDevice(account, pairing.deviceId, pairing.publicKey, pairing.deviceName)) return send(res, 409, { error: "Cihaz zaten kayıtlı veya eklenemedi." });
       await markPairingApproved(account, pairing.requestId);
       return send(res, 200, { approved: true, deviceName: pairing.deviceName });
@@ -1042,7 +1055,11 @@ const server = http.createServer(async (req, res) => {
       if (await deviceCount(account) < 2) return send(res, 409, { error: "Hesapta en az bir onaylı cihaz kalmalı." });
       if (!await revokeDevice(account, body.deviceId)) return send(res, 404, { error: "Cihaz bulunamadı." });
       for (const [sid, session] of sessions) if (session.username === auth.username && session.deviceId === body.deviceId) sessions.delete(sid);
-      try { await sql(account, "DELETE FROM kasa_sessions WHERE user_id=? AND device_id=?", [arg("text", account.id), arg("text", body.deviceId)]); } catch {}
+      try {
+        await sql(account, "DELETE FROM kasa_sessions WHERE user_id=? AND device_id=?", [arg("text", account.id), arg("text", body.deviceId)]);
+      } catch (err) {
+        console.error(`[kasa-api] POST /api/device/revoke session-cleanup-failed user=${auth.username} detail=${String(err?.logDetail || err?.message || "").slice(0, 120)}`);
+      }
       return send(res, 200, { revoked: true });
     }
     if (req.method === "GET" && url.pathname === "/api/vault") {

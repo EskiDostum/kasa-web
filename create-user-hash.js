@@ -21,6 +21,7 @@ async function main() {
   rl.close();
   const password = await secretPrompt("Bu hesap için güçlü ana parola (gizli): ");
   if (password.length < 12) throw new Error("En az 12 karakter kullan.");
+  if (password.length > 1024) throw new Error("Parola en fazla 1024 karakter olabilir.");
   let hash;
   if (useV2) {
     const authSalt = crypto.randomBytes(16).toString("base64");

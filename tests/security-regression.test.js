@@ -593,6 +593,85 @@ test("fourth-pass hardening: server and client invariants for bootstrap, authv2 
   assert.match(upgUi, /res\.historyUpdated === false/);
 });
 
+test("10-iteration audit: HIBP proxy enforces streaming byte limit and content-length cap", async () => {
+  const { fetchHibpRange } = require("../lib/hibp");
+  await assert.rejects(
+    () => fetchHibpRange("AAAAA", async () => ({
+      ok: true,
+      headers: { get: name => (name.toLowerCase() === "content-length" ? "300000" : null) },
+      body: null,
+      async text() { throw new Error("must not buffer body when Content-Length exceeds cap"); }
+    })),
+    err => err.status === 502
+  );
+
+  let chunksRead = 0;
+  let canceled = false;
+  const bigStream = new ReadableStream({
+    pull(controller) {
+      chunksRead++;
+      controller.enqueue(new Uint8Array(100000));
+    },
+    cancel() {
+      canceled = true;
+    }
+  }, { highWaterMark: 0 });
+  await assert.rejects(
+    () => fetchHibpRange("AAAAA", async () => ({
+      ok: true,
+      headers: { get: () => null },
+      body: bigStream
+    })),
+    err => err.status === 502
+  );
+  assert.equal(canceled, true);
+  assert.equal(chunksRead, 3);
+});
+
+test("10-iteration audit: deviceChallenges are capped per user and server/client/CLI invariants hold", () => {
+  const vm = require("node:vm");
+  const { issueDeviceChallenge, consumeDeviceChallenge } = require("../server");
+  const issued = [];
+  for (let i = 0; i < 70; i++) {
+    issued.push(issueDeviceChallenge("cap-test-user", "A".repeat(32), "login"));
+  }
+  // Oldest 6 should have been evicted by MAX_DEVICE_CHALLENGES_PER_USER = 64
+  assert.equal(consumeDeviceChallenge(issued[0].challengeId, "cap-test-user", "A".repeat(32), "login", "sig", {}), false);
+
+  const serverSrc = fs.readFileSync("server.js", "utf8");
+  const appSrc = fs.readFileSync("public/app.js", "utf8");
+  const cliSrc = fs.readFileSync("create-user-hash.js", "utf8");
+
+  assert.match(serverSrc, /try \{ url = new URL\(req\.url \|\| "\/", "http:\/\/localhost"\); \}/);
+  assert.match(serverSrc, /if \(!SESSION_SECRET \|\| Buffer\.byteLength\(SESSION_SECRET, "utf8"\) < 32\) return null;/);
+  assert.match(serverSrc, /while \(sessions\.size >= MAX_SESSIONS\) sessions\.delete\(sessions\.keys\(\)\.next\(\)\.value\);\s*sessions\.set\(sid, session\);/);
+  assert.match(serverSrc, /deviceCount\(account\) >= MAX_DEVICES_PER_USER/);
+  assert.match(serverSrc, /revokeSessionByFingerprint db-delete-failed/);
+  assert.match(serverSrc, /\/api\/device\/revoke session-cleanup-failed/);
+  assert.match(cliSrc, /password\.length > 1024/);
+
+  const closeFn = appSrc.slice(appSrc.indexOf("function closeApp()"), appSrc.indexOf("async function localOfflineLogin("));
+  assert.match(closeFn, /\$\("dynamicFields"\)\.replaceChildren\(\);/);
+  assert.match(closeFn, /\$\("customFieldsEditor"\)\.replaceChildren\(\);/);
+
+  const histFn = appSrc.slice(appSrc.indexOf("async function openEntryHistory("), appSrc.indexOf("async function restoreEntryVersion("));
+  assert.match(histFn, /Object\.hasOwn\(ENTRY_TYPES, snap\.Type\)/);
+
+  // Verify parseExternalImport rejects > 5000 items and clamps group length
+  const impStart = appSrc.indexOf("function parseCsvRows(");
+  const impEnd = appSrc.indexOf("function updateStrengthMeter(");
+  const sandbox = { crypto: require("node:crypto").webcrypto };
+  vm.createContext(sandbox);
+  vm.runInContext(appSrc.slice(impStart, impEnd), sandbox);
+  const manyItems = JSON.stringify({ items: Array.from({ length: 5001 }, (_, i) => ({ type: 1, name: "Item " + i, login: {} })) });
+  assert.throws(() => sandbox.parseExternalImport("bw.json", manyItems), /5000/);
+  const longGroup = JSON.stringify({ folders: [{ id: "f1", name: "G".repeat(200) }], items: [{ type: 1, name: "Site", folderId: "f1", login: { username: "u".repeat(500), password: "p" } }] });
+  const parsed = sandbox.parseExternalImport("bw.json", longGroup);
+  assert.equal(parsed[0].Group.length, 64);
+  assert.equal(parsed[0].Username.length, 320);
+});
+
+
 
 
 
