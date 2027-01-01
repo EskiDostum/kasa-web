@@ -467,6 +467,7 @@ async function enableSecretKeyProtection() {
   let newSalt = "", newPayload = "";
   $("enableSecretKey").disabled = true; syncing = true; criticalOp = true;
   $("secretKeyMessage").textContent = "Kasa 2SKD (Secret Key) ile yeniden şifreleniyor…";
+  let committed = false;
   try {
     await archivePreMigrationCopy(user.id, oldSnapshot, inspectEnvelope(oldSnapshot.payload));
     newSalt = b64(randomBytes(16));
@@ -474,6 +475,7 @@ async function enableSecretKeyProtection() {
     newPayload = await encryptVault(masterPassword, newSalt);
     await verifyPayloadWithCurrentKeys(newPayload, vault, newSalt);
     const write = await api("/api/vault", { method: "PUT", body: JSON.stringify({ salt: newSalt, payload: newPayload, expectedRevision: oldSnapshot.revision }) });
+    committed = true;
     activeSecretKey = nextKey;
     pendingSecretKey = "";
     snapshot = { salt: newSalt, payload: newPayload, revision: write.current.revision, pending: false };
@@ -484,9 +486,28 @@ async function enableSecretKeyProtection() {
     status("Secret Key etkin · revizyon " + snapshot.revision);
     toast("128-bit Secret Key (2SKD) etkinleştirildi.");
   } catch (error) {
-    keyParts = oldKeyParts;
-    activeSecretKey = oldSecretKey;
-    $("secretKeyMessage").textContent = error.message;
+    if (!committed && newPayload && !(error.status >= 400 && error.status < 500) && error.status !== 503) {
+      try {
+        const remote = (await api("/api/vault")).vault;
+        if (remote && remote.salt === newSalt && remote.payload === newPayload) {
+          committed = true;
+          activeSecretKey = nextKey;
+          pendingSecretKey = "";
+          snapshot = { salt: newSalt, payload: newPayload, revision: remote.revision, pending: false };
+          await putLocal(vaultKey(user.id), snapshot);
+          await putLocal(secretKeyStorageName(user.username), nextKey);
+          await recordSecurityState(user.id, snapshot);
+          $("secretKeyDialog").close();
+          status("Secret Key etkin · revizyon " + snapshot.revision);
+          toast("128-bit Secret Key (2SKD) sunucuda doğrulandı ve etkinleştirildi.");
+        }
+      } catch {}
+    }
+    if (!committed) {
+      keyParts = oldKeyParts;
+      activeSecretKey = oldSecretKey;
+      $("secretKeyMessage").textContent = error.message;
+    }
   } finally {
     syncing = false;
     criticalOp = false;
@@ -501,15 +522,17 @@ async function disableSecretKeyProtection() {
   if (syncing) { $("secretKeyMessage").textContent = "Kasa eşitleniyor; birkaç saniye sonra tekrar dene."; return; }
   if (snapshot.pending) { $("secretKeyMessage").textContent = "Önce kasanın Turso ile eşitlenmesini bekle."; return; }
   const oldSnapshot = snapshot, oldKeyParts = keyParts, oldSecretKey = activeSecretKey;
+  let newSalt = "", newPayload = "", committed = false;
   $("disableSecretKey").disabled = true; syncing = true; criticalOp = true;
   $("secretKeyMessage").textContent = "Kasa yalnızca ana parola ile yeniden şifreleniyor…";
   try {
     await archivePreMigrationCopy(user.id, oldSnapshot, inspectEnvelope(oldSnapshot.payload));
-    const newSalt = b64(randomBytes(16));
+    newSalt = b64(randomBytes(16));
     await deriveV3VaultKey(masterPassword, newSalt, ITERATIONS, "");
-    const newPayload = await encryptVault(masterPassword, newSalt);
+    newPayload = await encryptVault(masterPassword, newSalt);
     await verifyPayloadWithCurrentKeys(newPayload, vault, newSalt);
     const write = await api("/api/vault", { method: "PUT", body: JSON.stringify({ salt: newSalt, payload: newPayload, expectedRevision: oldSnapshot.revision, allowDisableSecretKey: true }) });
+    committed = true;
     activeSecretKey = "";
     snapshot = { salt: newSalt, payload: newPayload, revision: write.current.revision, pending: false };
     await putLocal(vaultKey(user.id), snapshot);
@@ -519,9 +542,27 @@ async function disableSecretKeyProtection() {
     status("Secret Key kapatıldı · revizyon " + snapshot.revision);
     toast("Secret Key kapatıldı; kasa yalnızca ana parolayla korunuyor.");
   } catch (error) {
-    keyParts = oldKeyParts;
-    activeSecretKey = oldSecretKey;
-    $("secretKeyMessage").textContent = error.message;
+    if (!committed && newPayload && !(error.status >= 400 && error.status < 500) && error.status !== 503) {
+      try {
+        const remote = (await api("/api/vault")).vault;
+        if (remote && remote.salt === newSalt && remote.payload === newPayload) {
+          committed = true;
+          activeSecretKey = "";
+          snapshot = { salt: newSalt, payload: newPayload, revision: remote.revision, pending: false };
+          await putLocal(vaultKey(user.id), snapshot);
+          await deleteLocal(secretKeyStorageName(user.username));
+          await recordSecurityState(user.id, snapshot, true);
+          $("secretKeyDialog").close();
+          status("Secret Key kapatıldı · revizyon " + snapshot.revision);
+          toast("Secret Key kapatma işlemi sunucuda doğrulandı.");
+        }
+      } catch {}
+    }
+    if (!committed) {
+      keyParts = oldKeyParts;
+      activeSecretKey = oldSecretKey;
+      $("secretKeyMessage").textContent = error.message;
+    }
   } finally {
     syncing = false;
     criticalOp = false;
@@ -1140,7 +1181,6 @@ async function onlineLogin(username, password) { const device = await getLocal(d
   }
   else {
     if (local) {
-      await putLocal(`unimported-vault:${user.id}:${Date.now()}`, { ...local, archivedAt: new Date().toISOString(), reason: "remote-vault-missing" });
       const createEmpty = await askConfirm("Sunucuda bu hesap için kasa kaydı bulunamadı ama bu cihazda kayıtlı bir kasa var. Yanlış/boş veritabanı bağlı olabilir. Mevcut yerel kopyayı arşivleyip boş bir kasa başlatmak istiyor musun? (Vazgeç dersen yerel kopyan korunur ve Turso’ya boş kasa yazılmaz.)", { title: "Uyarı: Sunucu kasası boş görünüyor", okText: "Boş kasa başlat", danger: true });
       if (!createEmpty) {
         snapshot = local;
@@ -1151,6 +1191,10 @@ async function onlineLogin(username, password) { const device = await getLocal(d
         toast("Yerel kasa korundu; sunucuya boş kasa yazılmadı.");
         return;
       }
+      const existingBackups = await listLocalBackups(user.id).catch(() => []);
+      const alreadyArchived = existingBackups.some(b => b.value?.salt === local.salt && b.value?.payload === local.payload);
+      if (!alreadyArchived) await putLocal(`unimported-vault:${user.id}:${Date.now()}`, { ...local, archivedAt: new Date().toISOString(), reason: "remote-vault-missing" });
+      await deleteLocal(secretKeyStorageName(user.username));
     }
     activeSecretKey = ""; vault = { Entries: [], Groups: ["Kişisel", "Alışveriş", "Aile", "Sosyal medya"] }; const salt = b64(randomBytes(16)); await deriveV3VaultKey(password, salt, ITERATIONS, ""); const payload = await encryptVault(password, salt); await verifyPayloadWithCurrentKeys(payload, vault, salt); snapshot = { salt, payload, revision: 0, pending: true }; await putLocal(vaultKey(user.id), snapshot); showApp(); if (local) toast("Önceki yerel kasa Sürüm Geçmişi → Yerel Yedekler altına arşivlendi."); await syncNow();
   }
@@ -1226,6 +1270,24 @@ async function changeMasterPassword(event) {
 }
 async function doLogin(event) { event.preventDefault(); const name = $("loginUser").value, password = $("loginPassword").value; if (!password) return; const device = await getLocal(deviceKeyName(name)); if (!device?.privateKey) { message("Bu tarayıcı onaylı değil. Yeni cihazı eşleştir veya ilk cihaz kurulumunu yap."); return; } $("loginForm").querySelector("button[type=submit]").disabled = true; message("Cihaz doğrulanıyor…", false); try { await onlineLogin(name, password); $("loginPassword").value = ""; } catch (e) { if (e.status === 401 || e.status === 429 || e.code === "DEVICE_UNAPPROVED" || e.code === "PASSKEY_REQUIRED" || e.code === "PASSKEY_FAILED") { message(e.message); } else { try { await localOfflineLogin(name, password); $("loginPassword").value = ""; } catch (offlineError) { message(navigator.onLine ? e.message : offlineError.message); } } } finally { $("loginForm").querySelector("button[type=submit]").disabled = false; } }
 async function persistVault() { if (!masterPassword) throw new Error("Oturum anahtarı yok; yeniden giriş yap."); const payload = await encryptVault(masterPassword, snapshot.salt); if (payload.length > MAX_VAULT_PAYLOAD_LENGTH) throw new Error("Kasa boyutu 1.5 MB sunucu sınırını aştı; büyük notları veya eski kayıtları temizleyip tekrar dene."); await verifyPayloadWithCurrentKeys(payload, vault, snapshot.salt); snapshot = { salt: snapshot.salt, payload, revision: snapshot.revision, pending: true }; await putLocal(vaultKey(user.id), snapshot); status("Yerel kayıt kaydedildi · eşitleme bekliyor", "pending"); renderEntries(); if (navigator.onLine) await syncNow(); }
+async function mutateVault(work) {
+  const prevVaultJson = JSON.stringify(vault);
+  const prevCurrentId = currentId;
+  const prevCurrentGroup = currentGroup;
+  try {
+    await work();
+    await persistVault();
+    return true;
+  } catch (error) {
+    vault = JSON.parse(prevVaultJson);
+    currentId = prevCurrentId;
+    currentGroup = prevCurrentGroup;
+    renderGroups();
+    renderEntries();
+    toast("Değişiklik kaydedilemedi: " + error.message);
+    return false;
+  }
+}
 async function syncNow() { if (!user || !snapshot || syncing || !navigator.onLine || checkIdleLock()) return; syncing = true; try { const result = await api("/api/vault"); if (result.userId !== user.id) { logout(); message("Sunucu oturumu bu hesapla uyuşmuyor. Yeniden giriş yap."); return; } const remote = result.vault;
     if (!remote) { const write = await api("/api/vault", { method: "PUT", body: JSON.stringify({ salt: snapshot.salt, payload: snapshot.payload, expectedRevision: 0 }) }); snapshot = { ...snapshot, revision: write.current.revision, pending: false }; await putLocal(vaultKey(user.id), snapshot); await recordSecurityState(user.id, snapshot); status("Turso doğrulandı · revizyon " + snapshot.revision); return; }
     if (snapshot.pending) {
@@ -1243,7 +1305,10 @@ async function syncNow() { if (!user || !snapshot || syncing || !navigator.onLin
   } catch (e) {
     if (e.status === 401) { logout(); message("Oturum sona erdi veya bu cihazın izni kaldırıldı. Yeniden giriş yap."); }
     else if (e.status === 409 && e.body?.conflict && e.body?.current) { await putLocal("conflict:" + user.id, e.body.current); status("Eşitleme çakışması · yerel veri korundu", "conflict"); toast("Bulut kopyası bu sırada değişti. İkisi de korundu."); setTimeout(showConflictPrompt, 0); }
-    else if (e.status === 409) { status(e.message, "conflict"); toast(e.message); }
+    else if (e.status === 409) {
+      if (snapshot?.forcePush) { const cleaned = { ...snapshot }; delete cleaned.forcePush; snapshot = cleaned; await putLocal(vaultKey(user.id), snapshot); }
+      status(e.message, "conflict"); toast(e.message);
+    }
     else status(navigator.onLine ? "Eşitleme hatası · yerel veri korundu" : "Çevrimdışı · eşitleme bekliyor", "pending");
   } finally { syncing = false; } }
 function startSyncLoop() { if (window.kasaSyncTimer) clearInterval(window.kasaSyncTimer); window.kasaSyncTimer = setInterval(syncNow, 30000); }
@@ -2264,21 +2329,21 @@ function showDetails(entry) {
     const restore = document.createElement("button");
     restore.className = "primary detail-action";
     restore.textContent = "Geri yükle";
-    restore.onclick = async () => { entry.DeletedAt = null; entry.UpdatedAt = new Date().toISOString(); await persistVault(); toast("Kayıt geri yüklendi."); showDetails(entry); };
+    restore.onclick = async () => { if (await mutateVault(() => { entry.DeletedAt = null; entry.UpdatedAt = new Date().toISOString(); })) { toast("Kayıt geri yüklendi."); showDetails(entry); } };
     const purge = document.createElement("button");
     purge.className = "danger detail-action";
     purge.textContent = "Kalıcı olarak sil";
-    purge.onclick = async () => { if (!await ensureReprompt(entry, "kalıcı silme")) return; if (!await askConfirm("Bu kayıt kalıcı olarak silinecek. Devam edilsin mi?", { title: "Kalıcı olarak sil", okText: "Sil", danger: true })) return; vault.Entries = vault.Entries.filter(x => x.Id !== entry.Id); currentId = null; await persistVault(); toast("Kayıt kalıcı olarak silindi."); showDetails(null); };
+    purge.onclick = async () => { if (!await ensureReprompt(entry, "kalıcı silme")) return; if (!await askConfirm("Bu kayıt kalıcı olarak silinecek. Devam edilsin mi?", { title: "Kalıcı olarak sil", okText: "Sil", danger: true })) return; if (await mutateVault(() => { vault.Entries = vault.Entries.filter(x => x.Id !== entry.Id); currentId = null; })) { toast("Kayıt kalıcı olarak silindi."); showDetails(null); } };
     actions.append(restore, purge);
   } else {
     const fav = document.createElement("button");
     fav.className = "secondary detail-action";
     fav.textContent = entry.Favorite ? "★ Favorilerden çıkar" : "☆ Favorilere ekle";
-    fav.onclick = async () => { entry.Favorite = !entry.Favorite; entry.UpdatedAt = new Date().toISOString(); await persistVault(); showDetails(entry); };
+    fav.onclick = async () => { if (await mutateVault(() => { entry.Favorite = !entry.Favorite; entry.UpdatedAt = new Date().toISOString(); })) showDetails(entry); };
     const archive = document.createElement("button");
     archive.className = "secondary detail-action";
     archive.textContent = entry.Archived ? "Arşivden çıkar" : "Arşivle";
-    archive.onclick = async () => { entry.Archived = !entry.Archived; entry.UpdatedAt = new Date().toISOString(); await persistVault(); toast(entry.Archived ? "Kayıt arşivlendi." : "Kayıt arşivden çıkarıldı."); showDetails(null); };
+    archive.onclick = async () => { if (await mutateVault(() => { entry.Archived = !entry.Archived; entry.UpdatedAt = new Date().toISOString(); })) { toast(entry.Archived ? "Kayıt arşivlendi." : "Kayıt arşivden çıkarıldı."); showDetails(null); } };
     if (Array.isArray(entry.History) && entry.History.length) {
       const histBtn = document.createElement("button");
       histBtn.className = "secondary detail-action";
@@ -2289,7 +2354,7 @@ function showDetails(entry) {
     const del = document.createElement("button");
     del.className = "danger detail-action";
     del.textContent = "Son silinenlere taşı";
-    del.onclick = async () => { entry.DeletedAt = new Date().toISOString(); entry.Favorite = false; currentId = null; await persistVault(); toast("Kayıt son silinenlere taşındı."); showDetails(null); };
+    del.onclick = async () => { if (await mutateVault(() => { entry.DeletedAt = new Date().toISOString(); entry.Favorite = false; currentId = null; })) { toast("Kayıt son silinenlere taşındı."); showDetails(null); } };
     actions.append(fav, archive, del);
   }
   pane.append(actions);
@@ -2353,10 +2418,12 @@ async function restoreEntryVersion(entry, index) {
     PasswordChangedAt: entry.Password !== target.Password ? now : entry.PasswordChangedAt
   };
   next.History = pushEntryHistory(entry, next);
-  const pos = vault.Entries.findIndex(x => x.Id === entry.Id);
-  if (pos >= 0) vault.Entries[pos] = next;
+  const ok = await mutateVault(() => {
+    const pos = vault.Entries.findIndex(x => x.Id === entry.Id);
+    if (pos >= 0) vault.Entries[pos] = next;
+  });
+  if (!ok) return;
   $("entryHistoryDialog").close();
-  await persistVault();
   toast("Önceki sürüm geri yüklendi.");
   showDetails(next);
 }
@@ -2548,6 +2615,10 @@ async function saveEntry(event) {
   const previous = id ? vault.Entries.find(x => x.Id === id) : null;
   const now = new Date().toISOString();
   const typeKey = ENTRY_TYPES[$("entryType").value] ? $("entryType").value : "login";
+  if (previous && (previous.Type || "login") === "login" && typeKey !== "login" && (previous.Username || previous.Password || previous.Url || previous.Totp)) {
+    const ok = await askConfirm("Bu kaydın kategorisini değiştirirsen mevcut kullanıcı adı, parola, URL ve 2FA alanları yeni sürümde temizlenecek (önceki sürüm kaydın Geçmiş bölümünde saklanır). Devam edilsin mi?", { title: "Kategori değişikliği uyarısı", okText: "Devam et", danger: true });
+    if (!ok) return;
+  }
   const nextPassword = typeKey === "login" ? $("password").value : "";
   const entry = {
     Id: id || crypto.randomUUID(),
@@ -2653,15 +2724,17 @@ async function importExternalVault(file) {
     if (!await askConfirm(`${parsed.length} kayıt bulundu. Mevcut kayıtların korunarak kasanın içine eklensin mi?`, { title: "İçe aktarma onayı", okText: "Ekle" })) return;
     const existingKeys = new Set((vault.Entries || []).map(e => `${e.Type || "login"}|${(e.Title || "").toLowerCase()}|${(e.Username || "").toLowerCase()}|${(e.Url || "").toLowerCase()}`));
     let added = 0, skipped = 0;
-    for (const item of parsed) {
-      if (!vault.Groups.includes(item.Group)) vault.Groups.push(item.Group);
-      const key = `${item.Type}|${(item.Title || "").toLowerCase()}|${(item.Username || "").toLowerCase()}|${(item.Url || "").toLowerCase()}`;
-      if (existingKeys.has(key)) { skipped++; continue; }
-      existingKeys.add(key);
-      vault.Entries.push(item);
-      added++;
-    }
-    await persistVault();
+    const saved = await mutateVault(() => {
+      for (const item of parsed) {
+        if (!vault.Groups.includes(item.Group)) vault.Groups.push(item.Group);
+        const key = `${item.Type}|${(item.Title || "").toLowerCase()}|${(item.Username || "").toLowerCase()}|${(item.Url || "").toLowerCase()}`;
+        if (existingKeys.has(key)) { skipped++; continue; }
+        existingKeys.add(key);
+        vault.Entries.push(item);
+        added++;
+      }
+    });
+    if (!saved) return;
     renderGroups();
     renderEntries();
     toast(`${added} kayıt eklendi${skipped ? `, ${skipped} tekrar atlandı` : ""}.`);
@@ -2677,9 +2750,11 @@ async function emptyTrashNow() {
   const flagged = trashed.find(e => e.RequireReprompt);
   if (flagged && !(await ensureReprompt(flagged, "çöp kutusunu kalıcı boşaltma"))) return;
   if (!await askConfirm(`Son silinenlerdeki ${count} kayıt kalıcı olarak silinecek. Devam edilsin mi?`, { title: "Çöp kutusunu boşalt", okText: "Boşalt", danger: true })) return;
-  vault.Entries = vault.Entries.filter(e => !e.DeletedAt);
-  if (currentId && !vault.Entries.some(e => e.Id === currentId)) currentId = null;
-  await persistVault();
+  const saved = await mutateVault(() => {
+    vault.Entries = vault.Entries.filter(e => !e.DeletedAt);
+    if (currentId && !vault.Entries.some(e => e.Id === currentId)) currentId = null;
+  });
+  if (!saved) return;
   toast("Çöp kutusu boşaltıldı.");
   showDetails(null);
 }
@@ -2740,8 +2815,8 @@ function generate() {
   updateStrengthMeter("generator", pw);
 }
 
-async function addGroup() { const name = await askPrompt("Yeni grup", "Grup adı", ""); if (!name?.trim()) return; if (vault.Groups.some(g => g.toLocaleLowerCase("tr-TR") === name.trim().toLocaleLowerCase("tr-TR"))) { toast("Bu grup zaten var."); return; } vault.Groups.push(name.trim()); await persistVault(); renderGroups(); }
-async function removeGroup() { if (!currentGroup) { toast("Önce silmek istediğin grubu seç."); return; } if (vault.Groups.length < 2) { toast("En az bir grup kalmalı."); return; } const replacement = vault.Groups.find(g => g !== currentGroup); if (!await askConfirm(`“${currentGroup}” grubu silinsin mi? İçindeki kayıtlar “${replacement}” grubuna taşınacak.`, { title: "Grubu sil", okText: "Sil", danger: true })) return; vault.Entries.forEach(e => { if (e.Group === currentGroup) e.Group = replacement; }); vault.Groups = vault.Groups.filter(g => g !== currentGroup); currentGroup = replacement; await persistVault(); renderGroups(); }
+async function addGroup() { const name = await askPrompt("Yeni grup", "Grup adı", ""); if (!name?.trim()) return; if (vault.Groups.some(g => g.toLocaleLowerCase("tr-TR") === name.trim().toLocaleLowerCase("tr-TR"))) { toast("Bu grup zaten var."); return; } if (await mutateVault(() => { vault.Groups.push(name.trim()); })) renderGroups(); }
+async function removeGroup() { if (!currentGroup) { toast("Önce silmek istediğin grubu seç."); return; } if (vault.Groups.length < 2) { toast("En az bir grup kalmalı."); return; } const replacement = vault.Groups.find(g => g !== currentGroup); if (!await askConfirm(`“${currentGroup}” grubu silinsin mi? İçindeki kayıtlar “${replacement}” grubuna taşınacak.`, { title: "Grubu sil", okText: "Sil", danger: true })) return; if (await mutateVault(() => { vault.Entries.forEach(e => { if (e.Group === currentGroup) e.Group = replacement; }); vault.Groups = vault.Groups.filter(g => g !== currentGroup); currentGroup = replacement; })) renderGroups(); }
 function logout(inactive = false) { const mins = effectiveIdleMinutes(); const request = api("/api/logout", { method: "POST", body: "{}" }).catch(() => {}); sessionStorage.removeItem("kasa-session-password"); closeApp(); if (inactive) message(`Kasa ${mins} dakika işlem yapılmadığı için kilitlendi.`, false); return request; }
 function hasOpenDialog() { return Array.from(document.querySelectorAll("dialog")).some(d => d.open); }
 function wireShortcuts() {

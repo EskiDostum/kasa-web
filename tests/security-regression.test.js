@@ -267,3 +267,82 @@ test("audit hardening invariants are wired in server.js and public/app.js", () =
   assert.match(indexSrc, /id="localBackupsList"/);
 });
 
+test("second-pass zero-data-loss safeguards: Secret Key read-back, mutateVault rollback, category warning, empty-remote dedupe, forcePush 409 clear", async () => {
+  const vm = require("node:vm");
+  const appSrc = fs.readFileSync("public/app.js", "utf8");
+
+  // 1. Secret Key enable/disable perform remote read-back verification on non-4xx failures
+  const enableSk = appSrc.slice(appSrc.indexOf("async function enableSecretKeyProtection()"), appSrc.indexOf("async function disableSecretKeyProtection()"));
+  const disableSk = appSrc.slice(appSrc.indexOf("async function disableSecretKeyProtection()"), appSrc.indexOf("async function deriveAuthKeyV2("));
+  assert.match(enableSk, /api\("\/api\/vault"\)/);
+  assert.match(disableSk, /api\("\/api\/vault"\)/);
+
+  // 2. Category change away from login warns explicitly before clearing credentials
+  assert.match(appSrc, /Kategori değişikliği uyarısı/);
+  assert.match(appSrc, /alreadyArchived = existingBackups\.some/);
+
+  // 3. mutateVault rolls back vault, currentId, and currentGroup when persistVault throws
+  const mvStart = appSrc.indexOf("async function mutateVault(");
+  const mvEnd = appSrc.indexOf("async function syncNow()");
+  const mvSrc = appSrc.slice(mvStart, mvEnd);
+  const toasts = [];
+  const sandbox = {
+    vault: { Entries: [{ Id: "keep", Title: "Bank" }], Groups: ["Kişisel"] },
+    currentId: "keep",
+    currentGroup: "Kişisel",
+    renderGroups: () => {},
+    renderEntries: () => {},
+    toast: msg => toasts.push(msg),
+    persistVault: async () => { throw new Error("1.5 MB limit"); }
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(mvSrc, sandbox);
+  const ok = await sandbox.mutateVault(() => {
+    sandbox.vault.Entries = [];
+    sandbox.currentId = null;
+    sandbox.currentGroup = "";
+  });
+  assert.equal(ok, false);
+  assert.equal(sandbox.vault.Entries.length, 1);
+  assert.equal(sandbox.vault.Entries[0].Id, "keep");
+  assert.equal(sandbox.currentId, "keep");
+  assert.equal(sandbox.currentGroup, "Kişisel");
+  assert.match(toasts[0], /1\.5 MB limit/);
+
+  // 4. syncNow clears forcePush on non-conflict 409 downgrade error so it does not spam every 30s
+  const syncStart = appSrc.indexOf("async function syncNow()");
+  const syncEnd = appSrc.indexOf("function startSyncLoop()");
+  const syncSrc = appSrc.slice(syncStart, syncEnd);
+  const store = new Map();
+  const syncBox = {
+    user: { id: "u1", username: "alper" },
+    snapshot: { salt: "s1", payload: "weak", revision: 2, pending: true, forcePush: true },
+    syncing: false,
+    navigator: { onLine: true },
+    checkIdleLock: () => false,
+    logout: () => {},
+    message: () => {},
+    vaultKey: id => "vault:" + id,
+    putLocal: async (k, v) => { store.set(k, v); },
+    recordSecurityState: async () => {},
+    detectSecurityDowngrade: async () => null,
+    status: () => {},
+    toast: () => {},
+    showConflictPrompt: () => {},
+    setTimeout: fn => fn(),
+    api: async (_url, opts) => {
+      if (!opts?.method) return { userId: "u1", vault: { salt: "s1", payload: "strong", revision: 2 } };
+      const err = new Error("Downgrade blocked");
+      err.status = 409;
+      err.body = { error: "Downgrade blocked" };
+      throw err;
+    }
+  };
+  vm.createContext(syncBox);
+  vm.runInContext(syncSrc, syncBox);
+  await syncBox.syncNow();
+  assert.equal(syncBox.snapshot.forcePush, undefined);
+  assert.equal(store.get("vault:u1").forcePush, undefined);
+});
+
+
