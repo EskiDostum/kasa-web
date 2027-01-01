@@ -42,6 +42,7 @@ const ABSOLUTE_SESSION_MS = SESSION_MAX_MINUTES * 60 * 1000;
 const MAX_SESSIONS = 384;
 const MAX_SESSIONS_PER_USER = 10;
 const MAX_PASSKEY_CHALLENGES_PER_USER = 64;
+const MAX_PASSKEYS_PER_USER = 10;
 const MAX_LOGIN_FAILURES = 2048;
 const sessions = new Map();
 const loginFailures = new Map();
@@ -124,7 +125,13 @@ function bodyJson(req, max = 2 * 1024 * 1024) {
   return new Promise((resolve, reject) => {
     let size = 0, chunks = [], rejected = false;
     req.on("data", chunk => { size += chunk.length; if (size > max) { if (!rejected) { rejected = true; reject(Object.assign(new Error("İstek boyutu sınırı aşıldı."), { status: 413 })); } return; } chunks.push(chunk); });
-    req.on("end", () => { try { resolve(JSON.parse(Buffer.concat(chunks).toString("utf8"))); } catch { reject(Object.assign(new Error("Geçersiz JSON."), { status: 400 })); } });
+    req.on("end", () => {
+      if (rejected) return;
+      let parsed;
+      try { parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")); } catch { return reject(Object.assign(new Error("Geçersiz JSON."), { status: 400 })); }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return reject(Object.assign(new Error("Geçersiz JSON nesnesi."), { status: 400 }));
+      resolve(parsed);
+    });
     req.on("error", reject);
   });
 }
@@ -161,7 +168,10 @@ async function listPasskeys(user) {
       try { const parsed = JSON.parse(cell(row[4]) || "[]"); if (Array.isArray(parsed)) transports = parsed.filter(t => typeof t === "string"); } catch {}
       return { id: cell(row[0]), name: cell(row[1]), publicKeySpki: cell(row[2]), signCount: Number(cell(row[3]) || 0), transports, createdAt: cell(row[5]), lastUsedAt: cell(row[6]) };
     });
-  } catch { return []; }
+  } catch (err) {
+    if (/no such table:\s*kasa_passkeys/i.test(String(err?.logDetail || ""))) return [];
+    throw err;
+  }
 }
 const DUMMY_PASSWORD_HASH = "pbkdf2-sha256$600000$AAAAAAAAAAAAAAAAAAAAAA==$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
 async function authorized(req, options = {}) {
@@ -218,7 +228,7 @@ function tursoEndpoint(value) {
   if (text.startsWith("libsql://")) text = "https://" + text.slice(9);
   if (/^https?:\/\/[^/?#]+:[0-9]+(?:[/?#]|$)/i.test(text)) throw new Error("Turso URL biçimi geçersiz.");
   const parsed = new URL(text);
-  if (parsed.protocol !== "https:" || parsed.username || parsed.password || !parsed.hostname.endsWith(".turso.io") || parsed.port || (parsed.pathname !== "/" && parsed.pathname !== "") || parsed.search || parsed.hash) throw new Error("Turso URL biçimi geçersiz.");
+  if (parsed.protocol !== "https:" || parsed.username || parsed.password || !/^[a-z0-9-]+(?:\.[a-z0-9-]+)*\.turso\.io$/i.test(parsed.hostname) || parsed.port || (parsed.pathname !== "/" && parsed.pathname !== "") || parsed.search || parsed.hash) throw new Error("Turso URL biçimi geçersiz.");
   return parsed.origin + "/v2/pipeline";
 }
 function arg(type, value) { return { type, value: String(value) }; }
@@ -589,6 +599,17 @@ async function rotateVaultPassword(user, data, passwordHash) {
   if (!verified || verified.revision !== data.expectedRevision + 1 || verified.salt !== data.salt || verified.payload !== data.payload) throw Object.assign(new Error("Parola değişikliği sonrası kasa doğrulanamadı."), { status: 502 });
   return { conflict: false, current: verified };
 }
+const sriCache = new Map();
+async function getAssetSriHash(fileName) {
+  const full = path.join(ROOT, "public", fileName);
+  const stat = await fs.promises.stat(full);
+  const cached = sriCache.get(fileName);
+  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) return cached.hash;
+  const buf = await fs.promises.readFile(full);
+  const hash = computeSriHash(buf);
+  sriCache.set(fileName, { mtimeMs: stat.mtimeMs, size: stat.size, hash });
+  return hash;
+}
 function staticFile(res, pathname) {
   const routes = {
     "/": "index.html",
@@ -602,14 +623,13 @@ function staticFile(res, pathname) {
   const file = routes[pathname];
   if (!file) return false;
   const full = path.join(ROOT, "public", file);
-  fs.readFile(full, (err, data) => {
+  fs.readFile(full, async (err, data) => {
     if (err) { res.writeHead(404); return res.end(); }
     let body = data;
     if (file === "index.html") {
       try {
-        const appBuf = fs.readFileSync(path.join(ROOT, "public", "app.js"));
-        const stylesBuf = fs.readFileSync(path.join(ROOT, "public", "styles.css"));
-        body = Buffer.from(injectSriIntoHtml(data.toString("utf8"), { app: computeSriHash(appBuf), styles: computeSriHash(stylesBuf) }), "utf8");
+        const [app, styles] = await Promise.all([getAssetSriHash("app.js"), getAssetSriHash("styles.css")]);
+        body = Buffer.from(injectSriIntoHtml(data.toString("utf8"), { app, styles }), "utf8");
       } catch {}
     }
     const type = file.endsWith(".js") ? "text/javascript; charset=utf-8" : file.endsWith(".css") ? "text/css; charset=utf-8" : file.endsWith(".svg") ? "image/svg+xml" : file.endsWith(".webmanifest") ? "application/manifest+json; charset=utf-8" : "text/html; charset=utf-8";
@@ -858,6 +878,15 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "POST" && url.pathname === "/api/passkeys/register/verify") {
       if (!auth) return send(res, 401, { error: "Oturum açılmalı." });
       const body = await bodyJson(req, 16384), account = users[auth.username];
+      const bucket = clientAddress(req) + ":passkey-register:" + auth.username, now = Date.now();
+      const failures = await loadEffectiveFailure(account, bucket, now);
+      if (failures.until > now) return send(res, 429, { error: "Çok fazla hatalı deneme. Birkaç dakika sonra tekrar dene." });
+      const currentHash = await getAccountPasswordHash(account);
+      if (!await verifyAuthCredential(body, currentHash)) {
+        await recordActionFailure(account, bucket, failures, now);
+        return send(res, 401, { error: "Parola doğrulanamadı." });
+      }
+      await clearActionFailure(account, bucket);
       const expectedChallenge = consumePasskeyChallenge(body.challengeId, auth.username, "register");
       if (!expectedChallenge) return send(res, 400, { error: "Passkey doğrulama süresi doldu; tekrar dene." });
       const id = typeof body.credentialId === "string" && /^[A-Za-z0-9_-]{16,512}$/.test(body.credentialId) ? body.credentialId : "";
@@ -866,19 +895,31 @@ const server = http.createServer(async (req, res) => {
       let verified;
       try { verified = verifyWebAuthnRegistration(body, { expectedChallenge, expectedOrigin: PUBLIC_ORIGIN, expectedRpId: RP_ID }); }
       catch (err) { return send(res, 400, { error: err.message }); }
+      const existing = await listPasskeys(account);
+      if (existing.length >= MAX_PASSKEYS_PER_USER) return send(res, 409, { error: `En fazla ${MAX_PASSKEYS_PER_USER} passkey eklenebilir.` });
       const transports = Array.isArray(body.transports) ? JSON.stringify(body.transports.filter(t => typeof t === "string").slice(0, 6)) : "[]";
       try {
         await sql(account, "INSERT INTO kasa_passkeys(id,user_id,username,name,public_key_spki,sign_count,transports) VALUES(?,?,?,?,?,?,?)", [arg("text", id), arg("text", account.id), arg("text", auth.username), arg("text", name), arg("text", verified.publicKeySpki), arg("integer", verified.signCount), arg("text", transports)]);
-      } catch {
-        return send(res, 503, { error: "Passkey tablosu bulunamadı. Önce passkey-migration.sql dosyasını çalıştır." });
+      } catch (err) {
+        const detail = String(err?.logDetail || "");
+        if (/no such table:\s*kasa_passkeys/i.test(detail)) return send(res, 503, { error: "Passkey tablosu bulunamadı. Önce passkey-migration.sql dosyasını çalıştır." });
+        if (/UNIQUE constraint/i.test(detail)) return send(res, 409, { error: "Bu passkey zaten kayıtlı." });
+        throw err;
       }
       return send(res, 200, { registered: true, id, name });
     }
     if (req.method === "POST" && url.pathname === "/api/passkeys/delete") {
       if (!auth) return send(res, 401, { error: "Oturum açılmalı." });
       const body = await bodyJson(req, 4096), account = users[auth.username];
+      const bucket = clientAddress(req) + ":passkey-delete:" + auth.username, now = Date.now();
+      const failures = await loadEffectiveFailure(account, bucket, now);
+      if (failures.until > now) return send(res, 429, { error: "Çok fazla hatalı deneme. Birkaç dakika sonra tekrar dene." });
       const currentHash = await getAccountPasswordHash(account);
-      if (!await verifyAuthCredential(body, currentHash)) return send(res, 401, { error: "Parola doğrulanamadı." });
+      if (!await verifyAuthCredential(body, currentHash)) {
+        await recordActionFailure(account, bucket, failures, now);
+        return send(res, 401, { error: "Parola doğrulanamadı." });
+      }
+      await clearActionFailure(account, bucket);
       if (typeof body.id !== "string" || !/^[A-Za-z0-9_-]{16,512}$/.test(body.id)) return send(res, 400, { error: "Geçersiz passkey kimliği." });
       const result = await sql(account, "DELETE FROM kasa_passkeys WHERE id=? AND user_id=?", [arg("text", body.id), arg("text", account.id)]);
       if (Number(result.affected_row_count) !== 1) return send(res, 404, { error: "Passkey bulunamadı." });
@@ -1056,4 +1097,4 @@ if (require.main === module) {
   validateRuntimeConfig();
   server.listen(PORT, HOST, () => console.log(`Kasa Web API listening on ${HOST}:${PORT}`));
 }
-module.exports = { server, verifyPassword, verifyAuthKeyV2, verifyAuthCredential, parsePasswordHash, createPasswordHash, createAuthV2Hash, fetchHibpRange, parseAuthenticatorData, verifyWebAuthnRegistration, verifyWebAuthnAssertion, issuePasskeyChallenge, consumePasskeyChallenge, getAccountPasswordHash, getStoredPasswordHashState, resolveClientIterations, upgradeAuthHashSafely, canRestoreHistorySnapshot, fetchHistorySnapshot, rotateVaultPassword, writeVault, validateVaultPayload, parseEnvelopeMeta, checkVaultTransition, computeSriHash, injectSriIntoHtml, tursoEndpoint, checkOrigin, validateRuntimeConfig, securityHeaders, cookieFlags, secretMatches, issueDeviceChallenge, consumeDeviceChallenge, sessionFingerprint, SESSION_IDLE_MINUTES, SESSION_MAX_MINUTES, SESSION_MS, ABSOLUTE_SESSION_MS };
+module.exports = { server, verifyPassword, verifyAuthKeyV2, verifyAuthCredential, parsePasswordHash, createPasswordHash, createAuthV2Hash, fetchHibpRange, parseAuthenticatorData, verifyWebAuthnRegistration, verifyWebAuthnAssertion, issuePasskeyChallenge, consumePasskeyChallenge, listPasskeys, getAccountPasswordHash, getStoredPasswordHashState, resolveClientIterations, upgradeAuthHashSafely, canRestoreHistorySnapshot, fetchHistorySnapshot, rotateVaultPassword, writeVault, validateVaultPayload, parseEnvelopeMeta, checkVaultTransition, computeSriHash, injectSriIntoHtml, tursoEndpoint, checkOrigin, validateRuntimeConfig, securityHeaders, cookieFlags, secretMatches, issueDeviceChallenge, consumeDeviceChallenge, sessionFingerprint, SESSION_IDLE_MINUTES, SESSION_MAX_MINUTES, SESSION_MS, ABSOLUTE_SESSION_MS };

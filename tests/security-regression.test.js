@@ -345,4 +345,111 @@ test("second-pass zero-data-loss safeguards: Secret Key read-back, mutateVault r
   assert.equal(store.get("vault:u1").forcePush, undefined);
 });
 
+test("third-pass hardening: strict Turso hostname rejects empty/malformed labels", () => {
+  assert.equal(tursoEndpoint("https://db-1.region.turso.io"), "https://db-1.region.turso.io/v2/pipeline");
+  assert.equal(tursoEndpoint("libsql://my-db.turso.io"), "https://my-db.turso.io/v2/pipeline");
+  assert.throws(() => tursoEndpoint("https://.turso.io"));
+  assert.throws(() => tursoEndpoint("https://db..turso.io"));
+  assert.throws(() => tursoEndpoint("https://db_name.turso.io"));
+});
+
+test("third-pass hardening: verifyWebAuthnRegistration enforces P-256 EC and >=2048-bit RSA", () => {
+  const crypto = require("node:crypto");
+  const { verifyWebAuthnRegistration } = require("../lib/webauthn");
+  const rpId = "kasa.example";
+  const origin = "https://kasa.example";
+  const challenge = crypto.randomBytes(32).toString("base64url");
+  const clientDataJSON = Buffer.from(JSON.stringify({ type: "webauthn.create", challenge, origin, crossOrigin: false })).toString("base64url");
+  const rpIdHash = crypto.createHash("sha256").update(rpId).digest();
+  const flagsAndCount = Buffer.from([0x01, 0x00, 0x00, 0x00, 0x01]);
+  const authenticatorData = Buffer.concat([rpIdHash, flagsAndCount]).toString("base64url");
+  const spki = pair => pair.publicKey.export({ type: "spki", format: "der" }).toString("base64url");
+
+  const p256 = crypto.generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+  const secp256k1 = crypto.generateKeyPairSync("ec", { namedCurve: "secp256k1" });
+  const rsa1024 = crypto.generateKeyPairSync("rsa", { modulusLength: 1024 });
+  const rsa2048 = crypto.generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const ed25519 = crypto.generateKeyPairSync("ed25519");
+
+  assert.equal(verifyWebAuthnRegistration({ clientDataJSON, authenticatorData, publicKeySpki: spki(p256) }, { expectedChallenge: challenge, expectedOrigin: origin, expectedRpId: rpId }).signCount, 1);
+  assert.equal(verifyWebAuthnRegistration({ clientDataJSON, authenticatorData, publicKeySpki: spki(rsa2048) }, { expectedChallenge: challenge, expectedOrigin: origin, expectedRpId: rpId }).signCount, 1);
+  assert.throws(() => verifyWebAuthnRegistration({ clientDataJSON, authenticatorData, publicKeySpki: spki(secp256k1) }, { expectedChallenge: challenge, expectedOrigin: origin, expectedRpId: rpId }), /prime256v1/);
+  assert.throws(() => verifyWebAuthnRegistration({ clientDataJSON, authenticatorData, publicKeySpki: spki(rsa1024) }, { expectedChallenge: challenge, expectedOrigin: origin, expectedRpId: rpId }), /2048/);
+  assert.throws(() => verifyWebAuthnRegistration({ clientDataJSON, authenticatorData, publicKeySpki: spki(ed25519) }, { expectedChallenge: challenge, expectedOrigin: origin, expectedRpId: rpId }), /Desteklenmeyen/);
+});
+
+test("third-pass hardening: listPasskeys fails closed on DB/network errors and allows only missing table", async () => {
+  const { listPasskeys } = require("../server");
+  const originalFetch = global.fetch;
+  const account = { id: "default", url: "https://example.turso.io", token: "tok" };
+  try {
+    global.fetch = async () => ({
+      ok: true,
+      async json() { return { results: [{ type: "error", error: { message: "SQLite error: no such table: kasa_passkeys" } }] }; }
+    });
+    assert.deepEqual(await listPasskeys(account), []);
+
+    global.fetch = async () => ({
+      ok: true,
+      async json() { return { results: [{ type: "error", error: { message: "SQLite error: disk I/O error" } }] }; }
+    });
+    await assert.rejects(() => listPasskeys(account), err => err.status === 502);
+
+    global.fetch = async () => ({ ok: false, status: 503 });
+    await assert.rejects(() => listPasskeys(account), err => err.status === 502);
+  } finally {
+    global.fetch = originalFetch;
+  }
+});
+
+test("third-pass hardening: API routes reject non-object JSON bodies with 400", async t => {
+  await new Promise((resolve, reject) => {
+    server.listen(0, "127.0.0.1", resolve);
+    server.once("error", reject);
+  });
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  for (const route of ["/api/auth/params", "/api/passkeys/login/options", "/api/account/recover"]) {
+    for (const payload of ["null", "[]", "\"text\"", "123"]) {
+      const res = await fetch(base + route, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Origin: "http://localhost:8787" },
+        body: payload
+      });
+      assert.equal(res.status, 400, `${route} with ${payload} should return 400`);
+    }
+  }
+});
+
+test("third-pass hardening: passkey routes, UI auth wiring, and async SRI cache invariants", () => {
+  const serverSrc = fs.readFileSync("server.js", "utf8");
+  const appSrc = fs.readFileSync("public/app.js", "utf8");
+
+  const regRoute = serverSrc.slice(serverSrc.indexOf("/api/passkeys/register/verify"), serverSrc.indexOf("/api/passkeys/delete"));
+  assert.match(regRoute, /loadEffectiveFailure\(/);
+  assert.match(regRoute, /verifyAuthCredential\(body, currentHash\)/);
+  assert.match(regRoute, /recordActionFailure\(/);
+  assert.match(regRoute, /clearActionFailure\(/);
+  assert.match(regRoute, /existing\.length >= MAX_PASSKEYS_PER_USER/);
+  assert.match(regRoute, /UNIQUE constraint/);
+  assert.match(regRoute, /no such table:\\s\*kasa_passkeys/);
+  assert.match(regRoute, /throw err;/);
+
+  const delRoute = serverSrc.slice(serverSrc.indexOf("/api/passkeys/delete"), serverSrc.indexOf("/api/account/recover"));
+  assert.match(delRoute, /loadEffectiveFailure\(/);
+  assert.match(delRoute, /recordActionFailure\(/);
+  assert.match(delRoute, /clearActionFailure\(/);
+
+  const staticFn = serverSrc.slice(serverSrc.indexOf("function staticFile("), serverSrc.indexOf("const server = http.createServer"));
+  assert.doesNotMatch(staticFn, /readFileSync/);
+  assert.match(staticFn, /getAssetSriHash\("app\.js"\)/);
+  assert.match(staticFn, /getAssetSriHash\("styles\.css"\)/);
+
+  const regUi = appSrc.slice(appSrc.indexOf("async function registerPasskey()"), appSrc.indexOf("async function deletePasskey("));
+  assert.match(regUi, /deviceAdminPassword/);
+  assert.match(regUi, /prepareAuthFields\(user\.username, password\)/);
+  assert.match(regUi, /\.\.\.authFields/);
+});
+
+
 

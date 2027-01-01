@@ -713,7 +713,13 @@ async function registerPasskey() {
     return;
   }
   const name = $("passkeyName").value.trim() || "Passkey";
+  const password = $("deviceAdminPassword").value;
+  if (!password) {
+    msg.textContent = "Passkey eklemek için yukarıdaki ‘Ana parola ile onayla’ alanına ana parolanı gir.";
+    return;
+  }
   try {
+    const authFields = await prepareAuthFields(user.username, password);
     const opts = await api("/api/passkeys/register/options", { method: "POST", body: "{}" });
     const credential = await navigator.credentials.create({
       publicKey: {
@@ -738,10 +744,12 @@ async function registerPasskey() {
         clientDataJSON: b64url(credential.response.clientDataJSON),
         authenticatorData: b64url(credential.response.getAuthenticatorData()),
         publicKeySpki: b64url(spki),
-        transports: credential.response.getTransports?.() || []
+        transports: credential.response.getTransports?.() || [],
+        ...authFields
       })
     });
     $("passkeyName").value = "";
+    $("deviceAdminPassword").value = "";
     msg.textContent = `${name} eklendi. Sonraki çevrimiçi girişlerde bu passkey istenecek.`;
     await renderPasskeyList();
   } catch (error) {
