@@ -38,7 +38,11 @@ test("vault and password verifier update in one revision-checked SQL statement",
     const statement = JSON.parse(options.body).requests[0].stmt;
     sqlCalls.push(statement);
     let result;
-    if (statement.sql.startsWith("SELECT vault_salt")) result = { affected_row_count: 0, rows: [[text(salt), text(payload), { type: "integer", value: updated ? "4" : "3" }]] };
+    if (statement.sql.startsWith("SELECT vault_salt")) {
+      const row = [text(salt), text(payload), { type: "integer", value: updated ? "4" : "3" }];
+      if (statement.sql.includes("password_hash")) row.push(text(passwordHash));
+      result = { affected_row_count: 0, rows: [row] };
+    }
     else if (statement.sql.startsWith("SELECT password_hash")) result = { affected_row_count: 0, rows: [[text(passwordHash)]] };
     else if (statement.sql.startsWith("UPDATE kasa_vault")) { updated = true; result = { affected_row_count: 1, rows: [] }; }
     else result = { affected_row_count: 1, rows: [] };

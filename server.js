@@ -269,7 +269,10 @@ async function fetchHistorySnapshot(user, revision) {
   return row ? { revision: Number(cell(row[0])), salt: cell(row[1]), payload: cell(row[2]), passwordHash: cell(row[3]) } : null;
 }
 function canRestoreHistorySnapshot(historic, currentPasswordHash) {
-  return !!historic && (!historic.passwordHash || historic.passwordHash === currentPasswordHash);
+  if (!historic) return false;
+  if (historic.passwordHash === null || historic.passwordHash === undefined) return true;
+  if (historic.passwordHash === "") return false;
+  return historic.passwordHash === currentPasswordHash;
 }
 async function getAccountPasswordHash(user) {
   if (!user.url || !user.token) return user.hash;
@@ -595,9 +598,11 @@ async function rotateVaultPassword(user, data, passwordHash) {
   await saveVaultHistory(user, current, await getAccountPasswordHash(user));
   const result = await sql(user, "UPDATE kasa_vault SET vault_salt=?,payload=?,revision=revision+1,password_hash=? WHERE user_id=? AND revision=?", [arg("text", data.salt), arg("text", data.payload), arg("text", passwordHash), arg("text", user.id), arg("integer", data.expectedRevision)]);
   if (Number(result.affected_row_count) !== 1) return { conflict: true, current: await fetchVault(user) };
-  const verified = await fetchVault(user);
-  if (!verified || verified.revision !== data.expectedRevision + 1 || verified.salt !== data.salt || verified.payload !== data.payload) throw Object.assign(new Error("Parola değişikliği sonrası kasa doğrulanamadı."), { status: 502 });
-  return { conflict: false, current: verified };
+  const verifiedRow = await sql(user, "SELECT vault_salt, payload, revision, password_hash FROM kasa_vault WHERE user_id = ?", [arg("text", user.id)]);
+  const row = verifiedRow.rows?.[0];
+  const verified = row ? { salt: cell(row[0]), payload: cell(row[1]), revision: Number(cell(row[2])), passwordHash: cell(row[3]) } : null;
+  if (!verified || verified.revision !== data.expectedRevision + 1 || verified.salt !== data.salt || verified.payload !== data.payload || verified.passwordHash !== passwordHash) throw Object.assign(new Error("Parola değişikliği sonrası kasa doğrulanamadı."), { status: 502 });
+  return { conflict: false, current: { salt: verified.salt, payload: verified.payload, revision: verified.revision } };
 }
 const sriCache = new Map();
 async function getAssetSriHash(fileName) {
@@ -674,30 +679,38 @@ const server = http.createServer(async (req, res) => {
       });
     }
     if (req.method === "POST" && url.pathname === "/api/device/challenge") {
-      const body = await bodyJson(req, 8192), username = typeof body.username === "string" ? body.username.toLocaleLowerCase("tr-TR").trim() : "";
+      const body = await bodyJson(req, 8192), submitted = typeof body.username === "string" ? body.username : "";
+      const username = submitted.length <= 64 ? submitted.toLocaleLowerCase("tr-TR").trim() : "";
       const purpose = body.purpose;
       if (!Object.hasOwn(users, username) || !validDeviceId(body.deviceId) || !["bootstrap", "login"].includes(purpose)) return send(res, 400, { error: "Cihaz isteği geçersiz." });
       if (!allowRequestWindow(clientAddress(req) + ":device-challenge", 30, 60 * 1000)) return send(res, 429, { error: "Çok fazla cihaz doğrulama isteği. Bir dakika sonra tekrar dene." });
       return send(res, 200, issueDeviceChallenge(username, body.deviceId, purpose));
     }
     if (req.method === "POST" && url.pathname === "/api/device/bootstrap") {
-      const body = await bodyJson(req, 16384), username = typeof body.username === "string" ? body.username.toLocaleLowerCase("tr-TR").trim() : "";
+      const body = await bodyJson(req, 16384), submitted = typeof body.username === "string" ? body.username : "";
+      const username = submitted.length <= 64 ? submitted.toLocaleLowerCase("tr-TR").trim() : "";
       const user = Object.hasOwn(users, username) ? users[username] : null;
-      const bucket = clientAddress(req) + ":" + username, now = Date.now();
-      pruneLoginFailures(now);
-      const record = loginFailures.get(bucket) || { count: 0, until: 0 };
-      if (record.until > now) return send(res, 429, { error: "Çok fazla başarısız kurulum denemesi. Daha sonra tekrar dene." });
+      const bucket = clientAddress(req) + ":device-bootstrap:" + username, now = Date.now();
+      const failures = await loadEffectiveFailure(user, bucket, now);
+      if (failures.until > now) return send(res, 429, { error: "Çok fazla başarısız kurulum denemesi. Daha sonra tekrar dene." });
       const passwordHash = user ? await getAccountPasswordHash(user) : DUMMY_PASSWORD_HASH;
       const passwordOk = await verifyAuthCredential(body, passwordHash);
-      if (!user || !passwordOk || !secretMatches(user.setupCode, body.setupCode)) { record.count++; record.lastAttempt = now; if (record.count >= 6) { record.count = 0; record.until = now + 5 * 60 * 1000; } loginFailures.set(bucket, record); return send(res, 401, { error: "İlk cihaz kurulumu doğrulanamadı." }); }
-      if (!validDeviceId(body.deviceId) || !validDeviceName(body.deviceName) || !importDevicePublicKey(body.publicKey) || !consumeDeviceChallenge(body.challengeId, username, body.deviceId, "bootstrap", body.signature, body.publicKey)) { record.count++; record.lastAttempt = now; if (record.count >= 6) { record.count = 0; record.until = now + 5 * 60 * 1000; } loginFailures.set(bucket, record); return send(res, 401, { error: "İlk cihaz kurulumu doğrulanamadı." }); }
-      loginFailures.delete(bucket);
+      if (!user || !passwordOk || !secretMatches(user.setupCode, body.setupCode)) {
+        await recordActionFailure(user, bucket, failures, now);
+        return send(res, 401, { error: "İlk cihaz kurulumu doğrulanamadı." });
+      }
+      if (!validDeviceId(body.deviceId) || !validDeviceName(body.deviceName) || !importDevicePublicKey(body.publicKey) || !consumeDeviceChallenge(body.challengeId, username, body.deviceId, "bootstrap", body.signature, body.publicKey)) {
+        await recordActionFailure(user, bucket, failures, now);
+        return send(res, 401, { error: "İlk cihaz kurulumu doğrulanamadı." });
+      }
+      await clearActionFailure(user, bucket);
       if (await deviceCount(user) !== 0) return send(res, 409, { error: "Bu hesapta cihaz kayıtlı; yeni cihazı eşleştirme koduyla onayla." });
       if (!await saveDevice(user, body.deviceId, body.publicKey, body.deviceName, true)) return send(res, 409, { error: "Cihaz kaydedilemedi." });
       return send(res, 200, { registered: true });
     }
     if (req.method === "POST" && url.pathname === "/api/device/pair") {
-      const body = await bodyJson(req, 16384), username = typeof body.username === "string" ? body.username.toLocaleLowerCase("tr-TR").trim() : "";
+      const body = await bodyJson(req, 16384), submitted = typeof body.username === "string" ? body.username : "";
+      const username = submitted.length <= 64 ? submitted.toLocaleLowerCase("tr-TR").trim() : "";
       const user = Object.hasOwn(users, username) ? users[username] : null;
       if (!user || !validDeviceId(body.deviceId) || !validDeviceName(body.deviceName) || !importDevicePublicKey(body.publicKey)) return send(res, 400, { error: "Cihaz isteği geçersiz." });
       if (!allowPairRequest(clientAddress(req) + ":" + user.id, Date.now())) return send(res, 429, { error: "Bu ağdan çok fazla eşleştirme isteği yapıldı. Daha sonra tekrar dene." });
@@ -705,7 +718,8 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, await createPairing(user, body));
     }
     if (req.method === "POST" && url.pathname === "/api/device/pairing-status") {
-      const body = await bodyJson(req, 4096), username = typeof body.username === "string" ? body.username.toLocaleLowerCase("tr-TR").trim() : "";
+      const body = await bodyJson(req, 4096), submitted = typeof body.username === "string" ? body.username : "";
+      const username = submitted.length <= 64 ? submitted.toLocaleLowerCase("tr-TR").trim() : "";
       const user = Object.hasOwn(users, username) ? users[username] : null;
       if (!user || typeof body.requestId !== "string" || !/^[A-Za-z0-9_-]{32}$/.test(body.requestId)) return send(res, 400, { error: "Eşleştirme isteği geçersiz." });
       if (!allowRequestWindow(clientAddress(req) + ":pairing-status:" + user.id, 30, 60 * 1000)) return send(res, 429, { error: "Çok sık eşleştirme durumu sorgulanıyor. Biraz sonra tekrar dene." });
@@ -814,6 +828,10 @@ const server = http.createServer(async (req, res) => {
       const failures = await loadEffectiveFailure(account, bucket, now);
       if (failures.until > now) return send(res, 429, { error: "Çok fazla başarısız parola değişikliği denemesi. Birkaç dakika sonra tekrar dene." });
       const currentHash = await getAccountPasswordHash(account);
+      const parsedCurrent = parsePasswordHash(currentHash);
+      if (parsedCurrent?.mode === "v2" && !useV2) {
+        return send(res, 409, { error: "Güvenlik düşürme (downgrade) engellendi: Auth v2 hesabında eski parola biçimine dönülemez." });
+      }
       const currentOk = await verifyAuthCredential({ password: currentPassword, authKey: body.currentAuthKey ?? body.authKey }, currentHash);
       if (!currentOk) {
         await recordActionFailure(account, bucket, failures, now);
@@ -827,8 +845,14 @@ const server = http.createServer(async (req, res) => {
       if (result.conflict) return send(res, 409, { error: "Kasa bu sırada başka bir cihazda değiştirildi; yeniden eşitleyip tekrar dene.", revision: result.current?.revision ?? null });
       await clearActionFailure(account, bucket);
       for (const [sid, session] of sessions) if (session.username === auth.username && session !== auth) sessions.delete(sid);
-      try { await sql(account, "DELETE FROM kasa_sessions WHERE username=? AND sid<>?", [arg("text", auth.username), arg("text", cookie(req, sessionCookieName()).split(".")[0])]); } catch {}
-      return send(res, 200, { revision: result.current.revision, authMode: useV2 ? "v2" : "legacy", authTag: authHashTag(nextHash) });
+      let sessionsRevoked = true;
+      try {
+        await sql(account, "DELETE FROM kasa_sessions WHERE username=? AND sid<>?", [arg("text", auth.username), arg("text", cookie(req, sessionCookieName()).split(".")[0])]);
+      } catch (err) {
+        sessionsRevoked = false;
+        console.error(`[kasa-api] POST /api/password/change session-cleanup-failed user=${auth.username} detail=${String(err?.logDetail || err?.message || "").slice(0, 120)}`);
+      }
+      return send(res, 200, { revision: result.current.revision, authMode: useV2 ? "v2" : "legacy", authTag: authHashTag(nextHash), sessionsRevoked });
     }
     if (req.method === "POST" && url.pathname === "/api/password/upgrade-auth") {
       if (!auth) return send(res, 401, { error: "Oturum açılmalı." });
@@ -847,9 +871,15 @@ const server = http.createServer(async (req, res) => {
       const nextHash = await createAuthV2Hash(body.newAuthSalt, body.newAuthKey, resolveClientIterations(body.clientIterations, currentHash));
       const upgraded = await upgradeAuthHashSafely(account, hashState.storedHash, nextHash);
       if (upgraded.conflict) return send(res, 409, { error: "Parola bu sırada başka bir cihazda değiştirildi; yenileyip tekrar dene." });
-      try { await sql(account, "UPDATE kasa_vault_history SET password_hash=? WHERE user_id=? AND password_hash=?", [arg("text", nextHash), arg("text", account.id), arg("text", currentHash)]); } catch {}
+      let historyUpdated = true;
+      try {
+        await sql(account, "UPDATE kasa_vault_history SET password_hash=? WHERE user_id=? AND password_hash=?", [arg("text", nextHash), arg("text", account.id), arg("text", currentHash)]);
+      } catch (err) {
+        historyUpdated = false;
+        console.error(`[kasa-api] POST /api/password/upgrade-auth history-retag-failed user=${auth.username} detail=${String(err?.logDetail || err?.message || "").slice(0, 120)}`);
+      }
       await clearActionFailure(account, bucket);
-      return send(res, 200, { upgraded: true, authMode: "v2", authTag: authHashTag(nextHash) });
+      return send(res, 200, { upgraded: true, authMode: "v2", authTag: authHashTag(nextHash), historyUpdated });
     }
     if (req.method === "POST" && url.pathname === "/api/watchtower/pwned-range") {
       if (!auth) return send(res, 401, { error: "Oturum açılmalı." });
@@ -926,7 +956,8 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, { deleted: true });
     }
     if (req.method === "POST" && url.pathname === "/api/account/recover") {
-      const body = await bodyJson(req, 8192), username = typeof body.username === "string" ? body.username.toLocaleLowerCase("tr-TR").trim() : "";
+      const body = await bodyJson(req, 8192), submitted = typeof body.username === "string" ? body.username : "";
+      const username = submitted.length <= 64 ? submitted.toLocaleLowerCase("tr-TR").trim() : "";
       const account = Object.hasOwn(users, username) ? users[username] : null;
       const bucket = clientAddress(req) + ":account-recovery:" + username, now = Date.now();
       const failures = await loadEffectiveFailure(account, bucket, now);
@@ -1046,6 +1077,7 @@ const server = http.createServer(async (req, res) => {
       if (!auth) return send(res, 401, { error: "Oturum açılmalı." });
       const body = await bodyJson(req);
       const revision = Number(body.revision);
+      if (!Number.isSafeInteger(revision) || revision < 1) return send(res, 400, { error: "Geçersiz sürüm." });
       const historic = await fetchHistorySnapshot(users[auth.username], revision);
       if (!historic) return send(res, 404, { error: "Sürüm bulunamadı." });
       const currentHash = await getAccountPasswordHash(users[auth.username]);

@@ -451,5 +451,148 @@ test("third-pass hardening: passkey routes, UI auth wiring, and async SRI cache 
   assert.match(regUi, /\.\.\.authFields/);
 });
 
+test("fourth-pass hardening: canRestoreHistorySnapshot rejects empty string while keeping legacy null readable", () => {
+  assert.equal(canRestoreHistorySnapshot({ passwordHash: "" }, "hash-a"), false);
+  assert.equal(canRestoreHistorySnapshot({ passwordHash: null }, "hash-a"), true);
+  assert.equal(canRestoreHistorySnapshot({ passwordHash: undefined }, "hash-a"), true);
+  assert.equal(canRestoreHistorySnapshot({ passwordHash: "hash-a" }, "hash-a"), true);
+  assert.equal(canRestoreHistorySnapshot({ passwordHash: "hash-a" }, "hash-b"), false);
+});
+
+test("fourth-pass hardening: rotateVaultPassword verifies password_hash on read-back", async () => {
+  const crypto = require("node:crypto");
+  const { rotateVaultPassword } = require("../server");
+  const originalFetch = global.fetch;
+  const salt = crypto.randomBytes(16).toString("base64");
+  const payload = Buffer.from(JSON.stringify({
+    Version: 3,
+    Cipher: "AES-256-GCM",
+    Kdf: "PBKDF2-SHA256",
+    KdfIterations: 650000,
+    HasSecretKey: false,
+    IV: crypto.randomBytes(12).toString("base64"),
+    Ciphertext: crypto.randomBytes(32).toString("base64")
+  })).toString("base64");
+  const account = { id: "default", url: "https://example.turso.io", token: "tok" };
+  try {
+    global.fetch = async (_url, opts) => {
+      const sqlText = JSON.parse(opts.body).requests[0].stmt.sql;
+      if (sqlText.startsWith("SELECT vault_salt, payload, revision FROM kasa_vault")) {
+        return { ok: true, async json() { return { results: [{ type: "ok", response: { result: { rows: [[{ type: "text", value: salt }, { type: "text", value: payload }, { type: "integer", value: "1" }]] } } }] }; } };
+      }
+      if (sqlText.startsWith("SELECT password_hash FROM kasa_vault")) {
+        return { ok: true, async json() { return { results: [{ type: "ok", response: { result: { rows: [[{ type: "text", value: "old-hash" }]] } } }] }; } };
+      }
+      if (sqlText.startsWith("INSERT INTO kasa_vault_history") || sqlText.startsWith("DELETE FROM kasa_vault_history")) {
+        return { ok: true, async json() { return { results: [{ type: "ok", response: { result: { affected_row_count: 1, rows: [] } } }] }; } };
+      }
+      if (sqlText.startsWith("UPDATE kasa_vault SET vault_salt=?")) {
+        return { ok: true, async json() { return { results: [{ type: "ok", response: { result: { affected_row_count: 1, rows: [] } } }] }; } };
+      }
+      if (sqlText.startsWith("SELECT vault_salt, payload, revision, password_hash FROM kasa_vault")) {
+        // Simulate password_hash failing to persist
+        return { ok: true, async json() { return { results: [{ type: "ok", response: { result: { rows: [[{ type: "text", value: salt }, { type: "text", value: payload }, { type: "integer", value: "2" }, { type: "text", value: "wrong-hash" }]] } } }] }; } };
+      }
+      throw new Error("unexpected sql: " + sqlText);
+    };
+    await assert.rejects(
+      () => rotateVaultPassword(account, { salt, payload, expectedRevision: 1 }, "expected-new-hash"),
+      err => err.status === 502
+    );
+  } finally {
+    global.fetch = originalFetch;
+  }
+});
+
+test("fourth-pass hardening: syncNow refuses to overwrite empty remote when local revision > 0 or remoteEmptyGuard is set", async () => {
+  const vm = require("node:vm");
+  const appSrc = fs.readFileSync("public/app.js", "utf8");
+  const syncSrc = appSrc.slice(appSrc.indexOf("async function syncNow()"), appSrc.indexOf("function startSyncLoop()"));
+
+  async function runEmptyRemote(snapshot, remoteEmptyGuard) {
+    let putCalled = false;
+    const statuses = [];
+    const sandbox = {
+      user: { id: "u1", username: "alper" },
+      snapshot: { ...snapshot },
+      syncing: false,
+      remoteEmptyGuard,
+      navigator: { onLine: true },
+      checkIdleLock: () => false,
+      logout: () => {},
+      message: () => {},
+      vaultKey: id => "vault:" + id,
+      putLocal: async () => {},
+      deleteLocal: async () => {},
+      secretKeyStorageName: u => "secret-key:" + u,
+      recordSecurityState: async () => {},
+      detectSecurityDowngrade: async () => null,
+      status: (text, kind) => statuses.push({ text, kind }),
+      toast: () => {},
+      showConflictPrompt: () => {},
+      setTimeout: fn => fn(),
+      api: async (_url, opts) => {
+        if (!opts?.method) return { userId: "u1", vault: null };
+        if (opts.method === "PUT") { putCalled = true; return { conflict: false, current: { salt: "s1", payload: "p1", revision: 1 } }; }
+        throw new Error("unexpected api call");
+      }
+    };
+    vm.createContext(sandbox);
+    vm.runInContext(syncSrc, sandbox);
+    await sandbox.syncNow();
+    return { putCalled, statuses };
+  }
+
+  const guardedRev = await runEmptyRemote({ salt: "s1", payload: "p1", revision: 5, pending: true }, false);
+  assert.equal(guardedRev.putCalled, false);
+  assert.equal(guardedRev.statuses[0].kind, "conflict");
+
+  const guardedFlag = await runEmptyRemote({ salt: "s1", payload: "p1", revision: 0, pending: true }, true);
+  assert.equal(guardedFlag.putCalled, false);
+  assert.equal(guardedFlag.statuses[0].kind, "conflict");
+
+  const freshInit = await runEmptyRemote({ salt: "s1", payload: "p1", revision: 0, pending: true }, false);
+  assert.equal(freshInit.putCalled, true);
+});
+
+test("fourth-pass hardening: server and client invariants for bootstrap, authv2 downgrade block, history snapshot, Secret Key cleanup, and import guards", () => {
+  const serverSrc = fs.readFileSync("server.js", "utf8");
+  const appSrc = fs.readFileSync("public/app.js", "utf8");
+
+  const bootRoute = serverSrc.slice(serverSrc.indexOf("/api/device/bootstrap"), serverSrc.indexOf("/api/device/pair"));
+  assert.match(bootRoute, /:device-bootstrap:/);
+  assert.match(bootRoute, /loadEffectiveFailure\(/);
+  assert.match(bootRoute, /recordActionFailure\(/);
+  assert.match(bootRoute, /clearActionFailure\(/);
+  assert.match(bootRoute, /submitted\.length <= 64/);
+
+  const pwRoute = serverSrc.slice(serverSrc.indexOf("/api/password/change"), serverSrc.indexOf("/api/password/upgrade-auth"));
+  assert.match(pwRoute, /parsedCurrent\?\.mode === "v2" && !useV2/);
+  assert.match(pwRoute, /sessionsRevoked/);
+
+  const upgRoute = serverSrc.slice(serverSrc.indexOf("/api/password/upgrade-auth"), serverSrc.indexOf("/api/watchtower/pwned-range"));
+  assert.match(upgRoute, /historyUpdated/);
+
+  const snapRoute = serverSrc.slice(serverSrc.indexOf("/api/vault/history/snapshot"), serverSrc.indexOf("if (req.method === \"PUT\" && url.pathname === \"/api/vault\")"));
+  assert.match(snapRoute, /Number\.isSafeInteger\(revision\) \|\| revision < 1/);
+
+  const syncFn = appSrc.slice(appSrc.indexOf("async function syncNow()"), appSrc.indexOf("function startSyncLoop()"));
+  assert.match(syncFn, /if \(!opened\.secretKey\) await deleteLocal\(secretKeyStorageName\(user\.username\)\);/);
+
+  const impEnc = appSrc.slice(appSrc.indexOf("async function importEncryptedVault("), appSrc.indexOf("async function renderLocalBackups("));
+  assert.match(impEnc, /file\.size > 2 \* 1024 \* 1024/);
+  assert.match(impEnc, /detectSecurityDowngrade\(/);
+
+  const impExt = appSrc.slice(appSrc.indexOf("async function importExternalVault("), appSrc.indexOf("async function emptyTrashNow("));
+  assert.match(impExt, /file\.size > 5 \* 1024 \* 1024/);
+
+  const chPw = appSrc.slice(appSrc.indexOf("async function changeMasterPassword("), appSrc.indexOf("async function doLogin("));
+  assert.match(chPw, /sessionsRevoked/);
+
+  const upgUi = appSrc.slice(appSrc.indexOf("async function upgradeToAuthV2()"), appSrc.indexOf("function status("));
+  assert.match(upgUi, /res\.historyUpdated === false/);
+});
+
+
 
 
