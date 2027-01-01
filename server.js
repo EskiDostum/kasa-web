@@ -267,6 +267,53 @@ async function getAccountPasswordHash(user) {
   const storedHash = cell(result.rows?.[0]?.[0]);
   return typeof storedHash === "string" && storedHash ? storedHash : user.hash;
 }
+async function getStoredPasswordHashState(user) {
+  if (!user.url || !user.token) return { storedHash: null, effectiveHash: user.hash };
+  const result = await sql(user, "SELECT password_hash FROM kasa_vault WHERE user_id = ?", [arg("text", user.id)]);
+  const row = result.rows?.[0];
+  if (!row) return { missingVault: true, storedHash: null, effectiveHash: user.hash };
+  const raw = cell(row[0]);
+  const storedHash = typeof raw === "string" && raw ? raw : null;
+  return { missingVault: false, storedHash, effectiveHash: storedHash || user.hash };
+}
+function resolveClientIterations(submitted, currentHash) {
+  const parsedCurrent = currentHash ? parsePasswordHash(currentHash) : null;
+  const minIter = Math.max(KDF_ITERATIONS, parsedCurrent?.mode === "v2" ? parsedCurrent.clientIterations : 0);
+  if (submitted === undefined || submitted === null) return minIter;
+  const next = Number(submitted);
+  if (!Number.isInteger(next) || next < minIter || next > 2000000) {
+    throw Object.assign(new Error("Güvenlik düşürme (downgrade) engellendi: Auth v2 iterasyon sayısı azaltılamaz."), { status: 409 });
+  }
+  return next;
+}
+async function upgradeAuthHashSafely(account, expectedStoredHash, nextHash) {
+  const result = expectedStoredHash
+    ? await sql(account, "UPDATE kasa_vault SET password_hash=? WHERE user_id=? AND password_hash=?", [arg("text", nextHash), arg("text", account.id), arg("text", expectedStoredHash)])
+    : await sql(account, "UPDATE kasa_vault SET password_hash=? WHERE user_id=? AND (password_hash IS NULL OR password_hash='')", [arg("text", nextHash), arg("text", account.id)]);
+  if (Number(result.affected_row_count) !== 1) return { conflict: true };
+  const verified = await sql(account, "SELECT password_hash FROM kasa_vault WHERE user_id=?", [arg("text", account.id)]);
+  const actualHash = cell(verified.rows?.[0]?.[0]);
+  if (actualHash !== nextHash) throw Object.assign(new Error("Auth v2 güncellemesi sonrası doğrulama başarısız oldu."), { status: 502 });
+  return { conflict: false };
+}
+async function loadEffectiveFailure(user, bucket, now) {
+  pruneLoginFailures(now);
+  const mem = loginFailures.get(bucket) || { count: 0, until: 0 };
+  const persisted = user ? await loadPersistentFailure(user, bucket) : null;
+  if (persisted && persisted.lastAttempt > (mem.lastAttempt || 0)) loginFailures.set(bucket, persisted);
+  return loginFailures.get(bucket) || mem;
+}
+async function recordActionFailure(user, bucket, record, now) {
+  record.count = (record.count || 0) + 1;
+  record.lastAttempt = now;
+  if (record.count >= 6) { record.count = 0; record.until = now + 5 * 60 * 1000; }
+  loginFailures.set(bucket, record);
+  if (user) await savePersistentFailure(user, bucket, record);
+}
+async function clearActionFailure(user, bucket) {
+  loginFailures.delete(bucket);
+  if (user) await deletePersistentFailure(user, bucket);
+}
 function validDeviceId(value) { return typeof value === "string" && /^[A-Za-z0-9_-]{32,64}$/.test(value); }
 function validDeviceName(value) { return typeof value === "string" && value.trim().length > 0 && value.length <= 80; }
 function importDevicePublicKey(value) {
@@ -744,24 +791,21 @@ const server = http.createServer(async (req, res) => {
       const newPassword = typeof body.newPassword === "string" ? body.newPassword : "";
       if (!useV2 && (newPassword.length < 12 || newPassword.length > 1024 || newPassword === currentPassword)) return send(res, 400, { error: "Yeni parola en az 12 karakter olmalı ve mevcut paroladan farklı olmalı." });
       const bucket = clientAddress(req) + ":password-change:" + auth.username, now = Date.now();
-      pruneLoginFailures(now);
-      const failures = loginFailures.get(bucket) || { count: 0, until: 0 };
+      const failures = await loadEffectiveFailure(account, bucket, now);
       if (failures.until > now) return send(res, 429, { error: "Çok fazla başarısız parola değişikliği denemesi. Birkaç dakika sonra tekrar dene." });
       const currentHash = await getAccountPasswordHash(account);
       const currentOk = await verifyAuthCredential({ password: currentPassword, authKey: body.currentAuthKey ?? body.authKey }, currentHash);
       if (!currentOk) {
-        failures.count++; failures.lastAttempt = now;
-        if (failures.count >= 6) { failures.count = 0; failures.until = now + 5 * 60 * 1000; }
-        loginFailures.set(bucket, failures);
+        await recordActionFailure(account, bucket, failures, now);
         return send(res, 401, { error: "Mevcut parola doğrulanamadı." });
       }
       if (useV2 && await verifyAuthKeyV2(body.newAuthKey, currentHash)) {
         return send(res, 400, { error: "Yeni parola mevcut paroladan farklı olmalı." });
       }
-      const nextHash = useV2 ? await createAuthV2Hash(body.newAuthSalt, body.newAuthKey, Number.isInteger(body.clientIterations) ? body.clientIterations : KDF_ITERATIONS) : await createPasswordHash(newPassword);
+      const nextHash = useV2 ? await createAuthV2Hash(body.newAuthSalt, body.newAuthKey, resolveClientIterations(body.clientIterations, currentHash)) : await createPasswordHash(newPassword);
       const result = await rotateVaultPassword(account, body, nextHash);
       if (result.conflict) return send(res, 409, { error: "Kasa bu sırada başka bir cihazda değiştirildi; yeniden eşitleyip tekrar dene.", revision: result.current?.revision ?? null });
-      loginFailures.delete(bucket);
+      await clearActionFailure(account, bucket);
       for (const [sid, session] of sessions) if (session.username === auth.username && session !== auth) sessions.delete(sid);
       try { await sql(account, "DELETE FROM kasa_sessions WHERE username=? AND sid<>?", [arg("text", auth.username), arg("text", cookie(req, sessionCookieName()).split(".")[0])]); } catch {}
       return send(res, 200, { revision: result.current.revision, authMode: useV2 ? "v2" : "legacy", authTag: authHashTag(nextHash) });
@@ -770,22 +814,21 @@ const server = http.createServer(async (req, res) => {
       if (!auth) return send(res, 401, { error: "Oturum açılmalı." });
       const body = await bodyJson(req, 8192), account = users[auth.username];
       const bucket = clientAddress(req) + ":upgrade-auth:" + auth.username, now = Date.now();
-      pruneLoginFailures(now);
-      const failures = loginFailures.get(bucket) || { count: 0, until: 0 };
+      const failures = await loadEffectiveFailure(account, bucket, now);
       if (failures.until > now) return send(res, 429, { error: "Çok fazla deneme. Birkaç dakika sonra tekrar dene." });
-      const currentHash = await getAccountPasswordHash(account);
+      const hashState = await getStoredPasswordHashState(account);
+      if (hashState.missingVault) return send(res, 409, { error: "Kasa kaydı bulunamadı." });
+      const currentHash = hashState.effectiveHash;
       const currentOk = await verifyAuthCredential({ password: body.currentPassword ?? body.password, authKey: body.currentAuthKey ?? body.authKey }, currentHash);
       if (!currentOk) {
-        failures.count++; failures.lastAttempt = now;
-        if (failures.count >= 6) { failures.count = 0; failures.until = now + 5 * 60 * 1000; }
-        loginFailures.set(bucket, failures);
+        await recordActionFailure(account, bucket, failures, now);
         return send(res, 401, { error: "Mevcut parola doğrulanamadı." });
       }
-      const nextHash = await createAuthV2Hash(body.newAuthSalt, body.newAuthKey, Number.isInteger(body.clientIterations) ? body.clientIterations : KDF_ITERATIONS);
-      const result = await sql(account, "UPDATE kasa_vault SET password_hash=? WHERE user_id=?", [arg("text", nextHash), arg("text", account.id)]);
-      if (Number(result.affected_row_count) !== 1) return send(res, 409, { error: "Kasa kaydı bulunamadı." });
+      const nextHash = await createAuthV2Hash(body.newAuthSalt, body.newAuthKey, resolveClientIterations(body.clientIterations, currentHash));
+      const upgraded = await upgradeAuthHashSafely(account, hashState.storedHash, nextHash);
+      if (upgraded.conflict) return send(res, 409, { error: "Parola bu sırada başka bir cihazda değiştirildi; yenileyip tekrar dene." });
       try { await sql(account, "UPDATE kasa_vault_history SET password_hash=? WHERE user_id=? AND password_hash=?", [arg("text", nextHash), arg("text", account.id), arg("text", currentHash)]); } catch {}
-      loginFailures.delete(bucket);
+      await clearActionFailure(account, bucket);
       return send(res, 200, { upgraded: true, authMode: "v2", authTag: authHashTag(nextHash) });
     }
     if (req.method === "POST" && url.pathname === "/api/watchtower/pwned-range") {
@@ -845,24 +888,25 @@ const server = http.createServer(async (req, res) => {
       const body = await bodyJson(req, 8192), username = typeof body.username === "string" ? body.username.toLocaleLowerCase("tr-TR").trim() : "";
       const account = Object.hasOwn(users, username) ? users[username] : null;
       const bucket = clientAddress(req) + ":account-recovery:" + username, now = Date.now();
-      pruneLoginFailures(now);
-      const failures = loginFailures.get(bucket) || { count: 0, until: 0 };
+      const failures = await loadEffectiveFailure(account, bucket, now);
       if (failures.until > now) return send(res, 429, { error: "Çok fazla kurtarma denemesi. Birkaç dakika sonra tekrar dene." });
       const hash = account ? await getAccountPasswordHash(account) : DUMMY_PASSWORD_HASH;
       if (!account || !await verifyAuthCredential(body, hash) || !secretMatches(account.setupCode, body.setupCode)) {
-        failures.count++; failures.lastAttempt = now;
-        if (failures.count >= 6) { failures.count = 0; failures.until = now + 5 * 60 * 1000; }
-        loginFailures.set(bucket, failures);
+        await recordActionFailure(account, bucket, failures, now);
         return send(res, 401, { error: "Kurtarma bilgileri doğrulanamadı." });
       }
       const count = await deviceCount(account);
       await sql(account, "DELETE FROM kasa_devices WHERE user_id=?", [arg("text", account.id)]);
       await sql(account, "DELETE FROM kasa_device_pairings WHERE user_id=?", [arg("text", account.id)]);
       await sql(account, "DELETE FROM kasa_sessions WHERE user_id=?", [arg("text", account.id)]);
-      try { await sql(account, "DELETE FROM kasa_passkeys WHERE user_id=?", [arg("text", account.id)]); } catch {}
+      try {
+        await sql(account, "DELETE FROM kasa_passkeys WHERE user_id=?", [arg("text", account.id)]);
+      } catch (err) {
+        if (!/no such table:\s*kasa_passkeys/i.test(String(err?.logDetail || ""))) throw err;
+      }
       await sql(account, "INSERT INTO kasa_account_recovery(id,user_id,device_count,note) VALUES(?,?,?,?)", [arg("text", crypto.randomBytes(24).toString("base64url")), arg("text", account.id), arg("integer", count), arg("text", "Setup code account recovery completed")]);
       for (const [sid, session] of sessions) if (session.username === username) sessions.delete(sid);
-      loginFailures.delete(bucket);
+      await clearActionFailure(account, bucket);
       return send(res, 200, { recovered: true });
     }
     if (req.method === "GET" && url.pathname === "/api/devices") {
@@ -889,31 +933,24 @@ const server = http.createServer(async (req, res) => {
       if (!auth) return send(res, 401, { error: "Oturum açılmalı." });
       const body = await bodyJson(req, 8192), account = users[auth.username];
       const bucket = clientAddress(req) + ":device-approve:" + auth.username, now = Date.now();
-      pruneLoginFailures(now);
-      const failures = loginFailures.get(bucket) || { count: 0, until: 0 };
+      const failures = await loadEffectiveFailure(account, bucket, now);
       if (failures.until > now) return send(res, 429, { error: "Çok fazla başarısız cihaz onayı. Birkaç dakika sonra tekrar dene." });
       const passwordOk = await verifyAuthCredential(body, await getAccountPasswordHash(account));
       const code = typeof body.code === "string" ? body.code.trim() : "";
       if (!passwordOk) {
-        failures.count++; failures.lastAttempt = now;
-        if (failures.count >= 6) { failures.count = 0; failures.until = now + 5 * 60 * 1000; }
-        loginFailures.set(bucket, failures);
+        await recordActionFailure(account, bucket, failures, now);
         return send(res, 401, { error: "Parola doğrulanamadı." });
       }
       if (!/^[A-Za-z0-9_-]{11}$/.test(code)) {
-        failures.count++; failures.lastAttempt = now;
-        if (failures.count >= 6) { failures.count = 0; failures.until = now + 5 * 60 * 1000; }
-        loginFailures.set(bucket, failures);
+        await recordActionFailure(account, bucket, failures, now);
         return send(res, 400, { error: "Eşleştirme kodu geçersiz veya süresi dolmuş." });
       }
       const pairing = await fetchPairingByCode(account, code);
       if (!pairing) {
-        failures.count++; failures.lastAttempt = now;
-        if (failures.count >= 6) { failures.count = 0; failures.until = now + 5 * 60 * 1000; }
-        loginFailures.set(bucket, failures);
+        await recordActionFailure(account, bucket, failures, now);
         return send(res, 400, { error: "Eşleştirme kodu geçersiz veya süresi dolmuş." });
       }
-      loginFailures.delete(bucket);
+      await clearActionFailure(account, bucket);
       if (!await saveDevice(account, pairing.deviceId, pairing.publicKey, pairing.deviceName)) return send(res, 409, { error: "Cihaz zaten kayıtlı veya eklenemedi." });
       await markPairingApproved(account, pairing.requestId);
       return send(res, 200, { approved: true, deviceName: pairing.deviceName });
@@ -922,16 +959,13 @@ const server = http.createServer(async (req, res) => {
       if (!auth) return send(res, 401, { error: "Oturum açılmalı." });
       const body = await bodyJson(req, 8192), account = users[auth.username];
       const bucket = clientAddress(req) + ":device-revoke:" + auth.username, now = Date.now();
-      pruneLoginFailures(now);
-      const failures = loginFailures.get(bucket) || { count: 0, until: 0 };
+      const failures = await loadEffectiveFailure(account, bucket, now);
       if (failures.until > now) return send(res, 429, { error: "Çok fazla başarısız cihaz işlemi. Birkaç dakika sonra tekrar dene." });
       if (!await verifyAuthCredential(body, await getAccountPasswordHash(account))) {
-        failures.count++; failures.lastAttempt = now;
-        if (failures.count >= 6) { failures.count = 0; failures.until = now + 5 * 60 * 1000; }
-        loginFailures.set(bucket, failures);
+        await recordActionFailure(account, bucket, failures, now);
         return send(res, 401, { error: "Parola doğrulanamadı." });
       }
-      loginFailures.delete(bucket);
+      await clearActionFailure(account, bucket);
       if (!validDeviceId(body.deviceId) || body.deviceId === auth.deviceId) return send(res, 400, { error: "Bu cihaz buradan kaldırılamaz." });
       if (await deviceCount(account) < 2) return send(res, 409, { error: "Hesapta en az bir onaylı cihaz kalmalı." });
       if (!await revokeDevice(account, body.deviceId)) return send(res, 404, { error: "Cihaz bulunamadı." });
@@ -959,11 +993,12 @@ const server = http.createServer(async (req, res) => {
       if (!canRestoreHistorySnapshot(historic, currentHash)) return send(res, 409, { error: "Bu sürüm eski ana parolayla şifrelenmiş. Önce eski parolayla kasa kurtarmaya gerek duyulur." });
       const current = await fetchVault(account);
       if (!current || current.revision !== body.expectedRevision) return send(res, 409, { error: "Kasa sürümü değişmiş; yenileyip tekrar dene." });
-      await saveVaultHistory(account, current, await getAccountPasswordHash(account));
+      checkVaultTransition(current.payload, historic.payload, { allowDisableSecretKey: body?.allowDisableSecretKey === true });
+      await saveVaultHistory(account, current, currentHash);
       const result = await sql(account, "UPDATE kasa_vault SET vault_salt=?,payload=?,revision=revision+1 WHERE user_id=? AND revision=?", [arg("text", historic.salt), arg("text", historic.payload), arg("text", account.id), arg("integer", current.revision)]);
       if (Number(result.affected_row_count) !== 1) return send(res, 409, { error: "Sürüm geri alınamadı." });
       const restored = await fetchVault(account);
-      if (!restored) return send(res, 502, { error: "Geri alınan sürüm doğrulanamadı." });
+      if (!restored || restored.revision !== current.revision + 1 || restored.salt !== historic.salt || restored.payload !== historic.payload) return send(res, 502, { error: "Geri alınan sürüm doğrulanamadı." });
       return send(res, 200, { vault: restored });
     }
     if (req.method === "POST" && url.pathname === "/api/vault/history/snapshot") {
@@ -1021,4 +1056,4 @@ if (require.main === module) {
   validateRuntimeConfig();
   server.listen(PORT, HOST, () => console.log(`Kasa Web API listening on ${HOST}:${PORT}`));
 }
-module.exports = { server, verifyPassword, verifyAuthKeyV2, verifyAuthCredential, parsePasswordHash, createPasswordHash, createAuthV2Hash, fetchHibpRange, parseAuthenticatorData, verifyWebAuthnRegistration, verifyWebAuthnAssertion, issuePasskeyChallenge, consumePasskeyChallenge, getAccountPasswordHash, canRestoreHistorySnapshot, fetchHistorySnapshot, rotateVaultPassword, writeVault, validateVaultPayload, parseEnvelopeMeta, checkVaultTransition, computeSriHash, injectSriIntoHtml, tursoEndpoint, checkOrigin, validateRuntimeConfig, securityHeaders, cookieFlags, secretMatches, issueDeviceChallenge, consumeDeviceChallenge, sessionFingerprint, SESSION_IDLE_MINUTES, SESSION_MAX_MINUTES, SESSION_MS, ABSOLUTE_SESSION_MS };
+module.exports = { server, verifyPassword, verifyAuthKeyV2, verifyAuthCredential, parsePasswordHash, createPasswordHash, createAuthV2Hash, fetchHibpRange, parseAuthenticatorData, verifyWebAuthnRegistration, verifyWebAuthnAssertion, issuePasskeyChallenge, consumePasskeyChallenge, getAccountPasswordHash, getStoredPasswordHashState, resolveClientIterations, upgradeAuthHashSafely, canRestoreHistorySnapshot, fetchHistorySnapshot, rotateVaultPassword, writeVault, validateVaultPayload, parseEnvelopeMeta, checkVaultTransition, computeSriHash, injectSriIntoHtml, tursoEndpoint, checkOrigin, validateRuntimeConfig, securityHeaders, cookieFlags, secretMatches, issueDeviceChallenge, consumeDeviceChallenge, sessionFingerprint, SESSION_IDLE_MINUTES, SESSION_MAX_MINUTES, SESSION_MS, ABSOLUTE_SESSION_MS };

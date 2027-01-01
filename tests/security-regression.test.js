@@ -170,4 +170,100 @@ test("syncNow pushes local pending edits on matching revision and flags conflict
   assert.equal(raced.conflictsShown, 1);
   assert.equal(raced.store.get("conflict:u1").payload, "raced-remote");
   assert.equal(raced.snapshot.pending, true);
+
+  // 5. Equal revision with different payload when NOT pending MUST flag conflict
+  const tampered = await runScenario({
+    localSnapshot: { salt: "s1", payload: "local-verified", revision: 5, pending: false },
+    remoteVault: { salt: "s1", payload: "server-swapped-same-rev", revision: 5 },
+    putHandler: () => { throw new Error("must not PUT"); }
+  });
+  assert.equal(tampered.conflictsShown, 1);
+  assert.equal(tampered.store.get("conflict:u1").payload, "server-swapped-same-rev");
+  assert.equal(tampered.snapshot.payload, "local-verified");
 });
+
+test("resolveClientIterations blocks downgrades below 650k or current authv2 iterations", () => {
+  const { resolveClientIterations } = require("../server");
+  const salt = "AAAAAAAAAAAAAAAAAAAAAA==";
+  const digest = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+  const v2At800k = `authv2$${salt}$800000$pbkdf2-sha256$100000$${salt}$${digest}`;
+  const legacyAt600k = `pbkdf2-sha256$600000$${salt}$${digest}`;
+
+  assert.equal(resolveClientIterations(undefined, legacyAt600k), 650000);
+  assert.equal(resolveClientIterations(650000, legacyAt600k), 650000);
+  assert.equal(resolveClientIterations(700000, legacyAt600k), 700000);
+  assert.throws(() => resolveClientIterations(310000, legacyAt600k), err => err.status === 409);
+  assert.throws(() => resolveClientIterations(600000, legacyAt600k), err => err.status === 409);
+
+  assert.equal(resolveClientIterations(undefined, v2At800k), 800000);
+  assert.equal(resolveClientIterations(800000, v2At800k), 800000);
+  assert.throws(() => resolveClientIterations(650000, v2At800k), err => err.status === 409);
+  assert.throws(() => resolveClientIterations(2500000, v2At800k), err => err.status === 409);
+});
+
+test("upgradeAuthHashSafely enforces compare-and-swap and read-after-write verification", async () => {
+  const { upgradeAuthHashSafely } = require("../server");
+  const originalFetch = global.fetch;
+  try {
+    let dbHash = "hash-old";
+    const account = { id: "default", url: "https://example.turso.io", token: "tok" };
+
+    // Simulate concurrent password rotation overwriting dbHash before upgrade-auth runs
+    global.fetch = async (_url, opts) => {
+      const body = JSON.parse(opts.body);
+      const stmt = body.requests[0].stmt;
+      if (stmt.sql.startsWith("UPDATE kasa_vault SET password_hash=? WHERE user_id=? AND password_hash=?")) {
+        const [next, _uid, expected] = stmt.args.map(a => a.value);
+        if (dbHash !== expected) {
+          return { ok: true, async json() { return { results: [{ type: "ok", response: { result: { affected_row_count: 0, rows: [] } } }] }; } };
+        }
+        dbHash = next;
+        return { ok: true, async json() { return { results: [{ type: "ok", response: { result: { affected_row_count: 1, rows: [] } } }] }; } };
+      }
+      if (stmt.sql.startsWith("SELECT password_hash FROM kasa_vault")) {
+        return { ok: true, async json() { return { results: [{ type: "ok", response: { result: { rows: [[{ type: "text", value: dbHash }]] } } }] }; } };
+      }
+      throw new Error("unexpected sql: " + stmt.sql);
+    };
+
+    const conflictResult = await upgradeAuthHashSafely(account, "hash-stale", "hash-v2-old-pw");
+    assert.equal(conflictResult.conflict, true);
+    assert.equal(dbHash, "hash-old");
+
+    const okResult = await upgradeAuthHashSafely(account, "hash-old", "hash-v2-new");
+    assert.equal(okResult.conflict, false);
+    assert.equal(dbHash, "hash-v2-new");
+  } finally {
+    global.fetch = originalFetch;
+  }
+});
+
+test("audit hardening invariants are wired in server.js and public/app.js", () => {
+  const serverSrc = fs.readFileSync("server.js", "utf8");
+  const appSrc = fs.readFileSync("public/app.js", "utf8");
+  const indexSrc = fs.readFileSync("public/index.html", "utf8");
+
+  const restoreRoute = serverSrc.slice(serverSrc.indexOf("/api/vault/history/restore"), serverSrc.indexOf("/api/vault/history/snapshot"));
+  assert.match(restoreRoute, /checkVaultTransition\(current\.payload, historic\.payload/);
+  assert.match(restoreRoute, /restored\.revision !== current\.revision \+ 1/);
+
+  const recoverRoute = serverSrc.slice(serverSrc.indexOf("/api/account/recover"), serverSrc.indexOf("/api/devices"));
+  assert.match(recoverRoute, /no such table:\\s\*kasa_passkeys/);
+  assert.match(recoverRoute, /loadEffectiveFailure\(/);
+
+  const clientRestore = appSrc.slice(appSrc.indexOf("async function restoreVaultHistory"), appSrc.indexOf("async function recoverAccount"));
+  assert.match(clientRestore, /if \(syncing\)/);
+  assert.match(clientRestore, /if \(snapshot\.pending\)/);
+  assert.match(clientRestore, /recordSecurityState\(user\.id, snapshot, downgradeReasons\.length > 0\)/);
+
+  assert.match(appSrc, /offline-copy-old-password/);
+  assert.match(appSrc, /remote-vault-missing/);
+  assert.match(appSrc, /function listLocalBackups\(/);
+  assert.match(appSrc, /function downloadLocalBackup\(/);
+  assert.match(appSrc, /const MAX_VAULT_PAYLOAD_LENGTH = 1500000;/);
+  assert.match(appSrc, /vault\.Entries = previousEntries;/);
+  assert.match(appSrc, /if \(!user \|\| !lastActivityAt \|\| criticalOp\) return false;/);
+  assert.match(appSrc, /if \(newPassword === currentPassword\)/);
+  assert.match(indexSrc, /id="localBackupsList"/);
+});
+
