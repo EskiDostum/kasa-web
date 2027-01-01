@@ -94,11 +94,11 @@ test("estimatePasswordStrength distinguishes weak and strong passwords", () => {
 test("Service Worker caches versioned shell assets by normalized pathname", () => {
   const sw = fs.readFileSync("public/sw.js", "utf8");
   const index = fs.readFileSync("public/index.html", "utf8");
-  assert.match(sw, /kasa-shell-v24/);
+  assert.match(sw, /kasa-shell-v25/);
   assert.match(sw, /function cacheKeyFor\(pathname\)/);
   assert.doesNotMatch(sw, /\|\|\s*url\.search/);
-  assert.match(index, /<script src="\/app\.js\?v=20270101-5"/);
-  assert.match(index, /href="\/styles\.css\?v=20270101-5"/);
+  assert.match(index, /<script src="\/app\.js\?v=20270101-6"/);
+  assert.match(index, /href="\/styles\.css\?v=20270101-6"/);
 });
 
 test("app.js avoids unsafe innerHTML and keeps reveal/large-type/archive/trash controls", () => {

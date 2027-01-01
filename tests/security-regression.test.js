@@ -671,6 +671,24 @@ test("10-iteration audit: deviceChallenges are capped per user and server/client
   assert.equal(parsed[0].Username.length, 320);
 });
 
+test("100-point matrix fixes: stale trash uses mutateVault, TOTP copy catches errors, customFields cap aligned, HIBP cache cleared on password update", () => {
+  const appSrc = fs.readFileSync("public/app.js", "utf8");
+  const wtFn = appSrc.slice(appSrc.indexOf("function renderWatchtower()"), appSrc.indexOf("function renderEntries()"));
+  assert.match(wtFn, /staleTrashEntries[\s\S]*?mutateVault\(/);
+
+  const totpFn = appSrc.slice(appSrc.indexOf("function createTotpCard("), appSrc.indexOf("function showDetails("));
+  assert.match(totpFn, /copyBtn\.onclick[\s\S]{0,400}try\s*\{\s*const res = await generateTotpCode/);
+
+  const impCap = appSrc.match(/item\.fields\.filter[\s\S]*?\.slice\(0, (\d+)\)/)?.[1];
+  const edCap = appSrc.slice(appSrc.indexOf("function readCustomFieldRows("), appSrc.indexOf("function readDynamicFieldValues(")).match(/\.slice\(0, (\d+)\)/)?.[1];
+  assert.equal(impCap, "50");
+  assert.equal(edCap, "50");
+
+  const saveFn = appSrc.slice(appSrc.indexOf("async function saveEntry("), appSrc.indexOf("async function openSessionsManager("));
+  assert.match(saveFn, /pwnedResults\.delete\(entry\.Id\)/);
+});
+
+
 
 
 

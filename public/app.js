@@ -2046,8 +2046,11 @@ function renderWatchtower() {
         if (flagged && !(await ensureReprompt(flagged, "30 günden eski çöp kutusu kayıtlarını silme"))) return;
         if (!await askConfirm(`30 günden eski ${stale.length} kayıt kalıcı olarak silinecek. Devam edilsin mi?`, { title: "Eski çöp kayıtlarını temizle", okText: "Temizle", danger: true })) return;
         const drop = new Set(stale.map(e => e.Id));
-        vault.Entries = vault.Entries.filter(e => !drop.has(e.Id));
-        await persistVault();
+        const ok = await mutateVault(() => {
+          vault.Entries = vault.Entries.filter(e => !drop.has(e.Id));
+          if (currentId && drop.has(currentId)) currentId = null;
+        });
+        if (!ok) return;
         toast(`${stale.length} eski kayıt temizlendi.`);
         renderWatchtower();
       }
@@ -2252,8 +2255,14 @@ function createTotpCard(secret, entry = null) {
       if (!(await ensureReprompt(entry, "TOTP kodu kopyalama"))) return;
       unlocked = true;
       revealBtn.textContent = "Gizle";
-      const res = await generateTotpCode(secret);
-      if (res) lastCode = res.code;
+      try {
+        const res = await generateTotpCode(secret);
+        if (res) lastCode = res.code;
+      } catch {
+        codeEl.textContent = "Geçersiz TOTP";
+        toast("Geçersiz TOTP anahtarı.");
+        return;
+      }
       startTicker();
     }
     copySecret(lastCode, "2FA kodu");
@@ -2599,7 +2608,7 @@ function readCustomFieldRows() {
     const secret = !!inputs[2]?.checked;
     if (label || value) rows.push({ label: label || "Özel alan", value, secret });
   }
-  return rows.slice(0, 20);
+  return rows.slice(0, 50);
 }
 
 function readDynamicFieldValues() {
@@ -2690,6 +2699,7 @@ async function saveEntry(event) {
     toast("Kayıt kaydedilemedi: " + error.message);
     return;
   }
+  if (previous && previous.Password !== nextPassword) pwnedResults.delete(entry.Id);
   $("editorDialog").close();
   showDetails(entry);
 }
